@@ -21,7 +21,7 @@
 - Health checks and upstream status tracking.
 - Selection policies: `RR` and `LEAST_CONN`.
 - Terminal dashboard (`tui`) and configurable dashboard modes.
-- Responsive web dashboard with light/dark themes (`GET /agent/`).
+- Responsive admin dashboard with light/dark themes, instance details, endpoint port map, and live traffic (`GET /agent/`).
 - REST status endpoint for connected instances and recent connection state (`GET /agent/instances`).
 - Liveness/readiness checks and Prometheus metrics.
 - Connection admission limits, dial failover, passive node ejection, and graceful draining.
@@ -40,6 +40,21 @@ Example:
 REGISTER 10.42.1.9 11212 my-shared-token
 ```
 
+Current cache nodes include their node identity and bound HTTP/replication endpoints:
+
+```text
+REGISTER_META <host> <cache-port> [token] <base64url-node-id> <http-port> <replication-host> <replication-port>
+```
+
+The node ID is UTF-8 encoded with URL-safe Base64. An HTTP or replication port of `0` means that listener's port
+is not yet available; a later registration refreshes it. Metadata follows the same token authentication and lease
+rules as `REGISTER`. Legacy `REGISTER` and DNS discovery remain supported; their unreported HTTP/replication
+ports are shown as unknown rather than inferred from the cache port. A legacy renewal clears previously
+advertised metadata for that address. Expired leases clear advertised endpoints even if DNS still discovers the
+node. Metadata commands are limited to 2048 characters; legacy commands keep their 512-character limit. Node IDs
+must be nonblank, contain no control characters, and fit within 128 characters; nodes with other IDs use legacy
+registration so caching remains available. Run the updated agent before enabling metadata-capable cache nodes.
+
 The agent replies before closing the registration connection:
 
 ```text
@@ -56,11 +71,19 @@ and token.
 
 ### Web dashboard and operations endpoints
 
-Open the end-user dashboard:
+Open the admin dashboard:
 
 ```text
 http://localhost:8080/agent/
 ```
+
+The sidebar opens the cluster overview, searchable instance list, port map, recent completed connections, and
+events. Each instance has a detail drawer with its cache/HTTP/replication ports, health check result, lease dates,
+connection counters, and traffic. Agent proxy, registration, and HTTP ports are shown separately. Port buttons
+copy the corresponding endpoint. The panel refreshes every three seconds; polling can be paused, refreshed
+manually, or exported as a JSON snapshot. The traffic chart uses counter changes observed while the page is open,
+with selectable 90-second, 3-minute, and 5-minute windows. Missing data stays unknown and failed refreshes visibly
+mark the last snapshot as stale. The interface supports mobile screens and remembers the selected theme.
 
 The underlying status API is:
 
@@ -68,7 +91,7 @@ The underlying status API is:
 curl http://localhost:8080/agent/instances
 ```
 
-This endpoint returns current instance list, health state, active/total connections, traffic counters, latest events, and recent connection summaries.
+This endpoint returns current instance list, health state, active/total connections, traffic counters, latest events, and recent connection summaries. The `agent` object contains bound listener ports and operational settings; each instance includes advertised endpoint metadata and lease timestamps. Unavailable metadata is `null`. Registration tokens are not included.
 
 - Liveness: `GET /q/health/live`
 - Readiness: `GET /q/health/ready`
@@ -122,7 +145,7 @@ See `src/main/resources/application.yaml`.
 - Sağlık kontrolleri ve upstream durum takibi.
 - Seçim politikaları: `RR` ve `LEAST_CONN`.
 - Terminal dashboard (`tui`) ve yapılandırılabilir dashboard modları.
-- Açık/koyu temalı responsive web paneli (`GET /agent/`).
+- Açık/koyu temalı responsive admin paneli; instance detayları, port haritası ve canlı trafik (`GET /agent/`).
 - Liveness/readiness kontrolleri ve Prometheus metrikleri.
 - Bağlantı limitleri, dial failover, pasif node ejection ve güvenli bağlantı drain.
 
@@ -140,6 +163,21 @@ REGISTER <host> <port> [token]
 REGISTER 10.42.1.9 11212 ortak-gizli-deger
 ```
 
+Güncel cache node'ları kendi kimliğini ve açılmış HTTP/replikasyon portlarını da bildirir:
+
+```text
+REGISTER_META <host> <cache-port> [token] <base64url-node-id> <http-port> <replication-host> <replication-port>
+```
+
+Node kimliği UTF-8 olarak URL-safe Base64 ile kodlanır. HTTP veya replikasyon portunun `0` olması, listener
+portunun henüz bilinmediğini belirtir; sonraki kayıt portu günceller. Metadata, `REGISTER` ile aynı token ve lease
+kurallarını kullanır. Eski `REGISTER` komutu ve DNS keşfi desteklenir; bildirilmeyen HTTP/replikasyon portları,
+cache portundan tahmin edilmeden bilinmiyor olarak gösterilir. Eski protokolle kayıt yenilemek aynı adresin
+önceki metadata bilgisini temizler. Kayıt süresi dolduğunda node DNS üzerinden keşfedilmeye devam etse bile
+bildirilen portlar temizlenir. Metadata komutları 2048, eski komutlar 512 karakterle sınırlıdır. Node kimliği
+boş olmamalı, kontrol karakteri içermemeli ve 128 karakteri aşmamalıdır; farklı kimliklere sahip node'lar cache
+erişimini sürdürmek için eski kayıt protokolünü kullanır. Metadata gönderen node'lardan önce güncel agent'ı çalıştırın.
+
 Agent, registration bağlantısını kapatmadan önce sonucu bildirir:
 
 ```text
@@ -156,11 +194,19 @@ token'ı açıkça ayarlamalıdır.
 
 ### Web paneli ve operasyon endpoint'leri
 
-Son kullanıcı panelini açın:
+Admin panelini açın:
 
 ```text
 http://localhost:8080/agent/
 ```
+
+Sol menüden küme özeti, aranabilir instance listesi, port haritası, son tamamlanan bağlantılar ve olaylar açılır.
+Instance detay paneli; cache/HTTP/replikasyon portlarını, sağlık kontrolünü, kayıt tarihlerini, bağlantı sayaçlarını
+ve trafiği gösterir. Agent'ın proxy, registration ve HTTP portları ayrı gösterilir. Port düğmeleri ilgili adresi
+kopyalar. Panel üç saniyede bir yenilenir; otomatik yenileme duraklatılabilir, elle yenilenebilir ve anlık durum
+JSON olarak indirilebilir. Trafik grafiği sayfa açıkken gözlenen sayaç farklarını 90 saniye, 3 dakika veya 5 dakika
+aralığında gösterir. Eksik bilgiler bilinmiyor olarak kalır; yenileme hatası son verinin güncel olmadığını açıkça
+belirtir. Arayüz mobil ekranlara uyum sağlar ve seçilen temayı hatırlar.
 
 Panelin kullandığı durum API'si:
 
@@ -168,7 +214,7 @@ Panelin kullandığı durum API'si:
 curl http://localhost:8080/agent/instances
 ```
 
-Bu endpoint; anlık instance listesi, sağlık durumu, aktif/toplam bağlantı sayıları, trafik sayaçları, son eventler ve son bağlantı özetlerini JSON olarak döner.
+Bu endpoint; anlık instance listesi, sağlık durumu, aktif/toplam bağlantı sayıları, trafik sayaçları, son eventler ve son bağlantı özetlerini JSON olarak döner. `agent` nesnesi açılmış listener portlarını ve operasyon ayarlarını, her instance ise bildirilen portları ve kayıt tarihlerini içerir. Bilinmeyen metadata alanları `null` olur. Kayıt token'ları yanıta dahil edilmez.
 
 - Liveness: `GET /q/health/live`
 - Readiness: `GET /q/health/ready`

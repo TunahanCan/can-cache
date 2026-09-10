@@ -1,6 +1,7 @@
 package com.cancache.agent.service;
 
 import com.cancache.agent.model.NodeStats;
+import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.UpstreamState;
 import org.junit.jupiter.api.Test;
 
@@ -13,6 +14,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -69,6 +71,37 @@ class UpstreamRegistryTest {
         registry.cleanupExpiredRegistrations();
 
         assertEquals(0, registry.total());
+    }
+
+    @Test
+    void expiredRegistrationShouldClearAdvertisedMetadataWhilePreservingDnsDiscovery() {
+        AtomicLong clock = new AtomicLong(1_700_000_000_000L);
+        UpstreamRegistry registry = new UpstreamRegistry(clock::get);
+        registry.replace(List.of("cache-node"), 11212);
+        InstanceMetadata metadata = new InstanceMetadata("node-1", 8081, "replication-node", 18081);
+        NodeStats node = registry.register("cache-node", 11212, 1000, 10, metadata);
+        node.state(UpstreamState.UP);
+        var registeredAt = node.registeredAt();
+        var expiresAt = node.registrationExpiresAt();
+
+        clock.addAndGet(999);
+        registry.cleanupExpiredRegistrations();
+        assertEquals(metadata, node.metadata());
+        clock.incrementAndGet();
+        registry.cleanupExpiredRegistrations();
+
+        assertSame(node, registry.all().getFirst());
+        assertEquals(1, registry.total());
+        assertTrue(registry.isManaged(node));
+        assertEquals(List.of(node), registry.ready());
+        assertNull(node.metadata(), "Expired registration must not advertise potentially stale endpoints");
+        assertEquals(registeredAt, node.lastRegistration());
+        assertEquals(expiresAt, node.registrationExpiresAt());
+
+        InstanceMetadata refreshed = new InstanceMetadata("node-2", 9091, "replication-node", 19081);
+        assertSame(node, registry.register("cache-node", 11212, 1000, 10, refreshed));
+        assertEquals(refreshed, node.metadata());
+        assertEquals(registeredAt.plusSeconds(1), node.lastRegistration());
     }
 
     @Test

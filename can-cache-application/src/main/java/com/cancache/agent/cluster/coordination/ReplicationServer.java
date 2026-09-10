@@ -107,7 +107,7 @@ public class ReplicationServer implements AutoCloseable
         socket.handler(connection::handleData);
     }
 
-    int actualPort()
+    public int actualPort()
     {
         return netServer == null ? -1 : netServer.actualPort();
     }

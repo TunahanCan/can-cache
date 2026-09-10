@@ -2,6 +2,7 @@ package com.cancache.agent.service;
 
 import com.cancache.agent.config.AgentConfig;
 import com.cancache.agent.config.AgentConfigValidator;
+import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.NodeStats;
 import io.quarkus.runtime.Startup;
 import io.vertx.core.Future;
@@ -19,6 +20,7 @@ import org.jboss.logging.Logger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,6 +34,7 @@ public class RegistrationService {
 
     private static final Logger LOG = Logger.getLogger(RegistrationService.class);
     private static final int MAX_MESSAGE_LENGTH = 512;
+    private static final int MAX_METADATA_MESSAGE_LENGTH = 2048;
 
     @Inject
     Vertx vertx;
@@ -162,7 +165,7 @@ public class RegistrationService {
                 return;
             }
             payload.append(buffer.toString(StandardCharsets.UTF_8));
-            if (payload.length() > MAX_MESSAGE_LENGTH) {
+            if (payload.length() > messageLengthLimit(payload)) {
                 respond(error("MESSAGE_TOO_LARGE", "Registration request is too large"));
                 return;
             }
@@ -189,8 +192,10 @@ public class RegistrationService {
             String[] parts = line.isBlank() ? new String[0] : line.split("\\s+");
             String configuredToken = registrationToken();
             boolean tokenRequired = !configuredToken.isBlank();
-            int expectedParts = tokenRequired ? 4 : 3;
-            if (parts.length != expectedParts || !"REGISTER".equalsIgnoreCase(parts[0])) {
+            boolean withMetadata = parts.length > 0 && "REGISTER_META".equalsIgnoreCase(parts[0]);
+            int baseParts = tokenRequired ? 4 : 3;
+            int expectedParts = baseParts + (withMetadata ? 4 : 0);
+            if (parts.length != expectedParts || (!withMetadata && !"REGISTER".equalsIgnoreCase(parts[0]))) {
                 respond(error("INVALID_REQUEST", tokenRequired
                         ? "Expected REGISTER <host> <port> <token>"
                         : "Expected REGISTER <host> <port>"));
@@ -212,9 +217,23 @@ public class RegistrationService {
             }
 
             long ttlMillis = config.registration().ttl().toMillis();
+            InstanceMetadata metadata = null;
+            if (withMetadata) {
+                try {
+                    String nodeId = new String(
+                            Base64.getUrlDecoder().decode(parts[baseParts]), StandardCharsets.UTF_8);
+                    int httpPort = Integer.parseInt(parts[baseParts + 1]);
+                    int replicationPort = Integer.parseInt(parts[baseParts + 3]);
+                    metadata = new InstanceMetadata(nodeId, httpPort == 0 ? null : httpPort,
+                            parts[baseParts + 2], replicationPort == 0 ? null : replicationPort);
+                } catch (IllegalArgumentException invalidMetadata) {
+                    respond(error("INVALID_METADATA", "Node metadata is invalid"));
+                    return;
+                }
+            }
             NodeStats node;
             try {
-                node = registry.register(parts[1], port, ttlMillis, config.registration().maxNodes());
+                node = registry.register(parts[1], port, ttlMillis, config.registration().maxNodes(), metadata);
             } catch (UpstreamRegistry.RegistrationCapacityExceededException capacityReached) {
                 metrics.addEvent("[WARN] registration node capacity reached");
                 respond(error("CAPACITY", "Registration node capacity has been reached"));
@@ -259,6 +278,21 @@ public class RegistrationService {
                 timeoutId = -1L;
             }
         }
+    }
+
+    private static int messageLengthLimit(StringBuilder payload) {
+        int commandStart = 0;
+        while (commandStart < payload.length() && Character.isWhitespace(payload.charAt(commandStart))) {
+            commandStart++;
+        }
+        String metadataCommand = "REGISTER_META";
+        int commandEnd = commandStart + metadataCommand.length();
+        if (commandEnd < payload.length()
+                && Character.isWhitespace(payload.charAt(commandEnd))
+                && metadataCommand.equalsIgnoreCase(payload.substring(commandStart, commandEnd))) {
+            return MAX_METADATA_MESSAGE_LENGTH;
+        }
+        return MAX_MESSAGE_LENGTH;
     }
 
     private static int findNewline(StringBuilder payload) {

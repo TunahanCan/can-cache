@@ -11,6 +11,10 @@ public final class NodeStats {
     private final AtomicReference<UpstreamState> state = new AtomicReference<>(UpstreamState.UNKNOWN);
     private volatile Instant lastCheck = Instant.EPOCH;
     private volatile String lastError = "-";
+    private volatile InstanceMetadata metadata;
+    private volatile Instant registeredAt;
+    private volatile Instant lastRegistration;
+    private volatile Instant registrationExpiresAt;
 
     private final AtomicInteger activeConn = new AtomicInteger();
     private final AtomicInteger pendingConn = new AtomicInteger();
@@ -26,6 +30,35 @@ public final class NodeStats {
 
     public NodeStats(UpstreamAddress address) {
         this.address = address;
+    }
+
+    public InstanceMetadata metadata() {
+        return metadata;
+    }
+
+    public Instant registeredAt() {
+        return registeredAt;
+    }
+
+    public Instant lastRegistration() {
+        return lastRegistration;
+    }
+
+    public Instant registrationExpiresAt() {
+        return registrationExpiresAt;
+    }
+
+    public void register(InstanceMetadata metadata, long now, long expiresAt) {
+        this.metadata = metadata;
+        if (registeredAt == null) {
+            registeredAt = Instant.ofEpochMilli(now);
+        }
+        lastRegistration = Instant.ofEpochMilli(now);
+        registrationExpiresAt = Instant.ofEpochMilli(expiresAt);
+    }
+
+    public void clearRegistrationMetadata() {
+        metadata = null;
     }
 
     public String address() {

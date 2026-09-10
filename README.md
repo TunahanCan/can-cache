@@ -98,7 +98,10 @@ Run agent:
 ```
 
 Clients connect only to the agent (`agent.listen.port`), while agent balances traffic across healthy cache nodes.
-Open `http://localhost:8080/agent/` for the live dashboard. Health and Prometheus endpoints are available at
+Open `http://localhost:8080/agent/` for the admin dashboard: instance health and details, cache/HTTP/replication
+ports, agent listener ports, live traffic, completed connections, and events. The panel includes search, status
+filters, endpoint copying, JSON export, and light/dark themes. Port metadata comes from the running cache nodes;
+legacy registrations and DNS-only nodes show unknown HTTP/replication ports. Health and Prometheus endpoints are available at
 `/q/health/live`, `/q/health/ready`, and `/q/metrics`.
 The HTTP operations surface binds to loopback by default. Put it behind an authenticated reverse proxy before
 exposing it outside a trusted host or network.

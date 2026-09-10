@@ -1,7 +1,11 @@
 package com.cancache.agent.net;
 
+import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.coordination.ReplicationServer;
 import com.cancache.agent.config.AppProperties;
 import io.quarkus.runtime.Startup;
+import io.quarkus.value.registry.ValueRegistry;
+import io.quarkus.vertx.http.HttpServer;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -17,6 +21,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
@@ -46,6 +51,18 @@ public class CanCacheAgentConnector {
 
     private volatile NetClient netClient;
     private long timerId = -1L;
+
+    @Inject
+    CanCachedServer cacheServer;
+
+    @Inject
+    ReplicationServer replicationServer;
+
+    @Inject
+    Node<String, String> localNode;
+
+    @Inject
+    ValueRegistry runtimeValues;
 
     @Inject
     public CanCacheAgentConnector(Vertx vertx, AppProperties properties) {
@@ -184,10 +201,9 @@ public class CanCacheAgentConnector {
         }
 
         String advertisedHost = resolveAdvertisedHost();
-        int servicePort = networkConfig.port();
+        int servicePort = cacheServer == null ? networkConfig.port() : cacheServer.port();
         String token = agentConfig.registrationToken().orElse("");
-        String registrationLine = "REGISTER " + advertisedHost + " " + servicePort
-                + (token == null || token.isBlank() ? "" : " " + token) + "\n";
+        String registrationLine = registrationLine(advertisedHost, servicePort, token);
 
         activeClient.connect(agentConfig.registrationPort(), agentConfig.host())
                 .onSuccess(socket -> new RegistrationAttempt(socket, advertisedHost, servicePort).send(registrationLine))
@@ -195,6 +211,23 @@ public class CanCacheAgentConnector {
                     onRegistrationResult(false, error, advertisedHost, servicePort);
                     registering.set(false);
                 });
+    }
+
+    String registrationLine(String host, int servicePort, String token) {
+        String auth = token == null || token.isBlank() ? "" : " " + token;
+        if (localNode == null || replicationServer == null || runtimeValues == null
+                || localNode.id() == null || localNode.id().isBlank() || localNode.id().length() > 128
+                || localNode.id().chars().anyMatch(Character::isISOControl)) {
+            // Older deployments may use IDs that cannot be represented by bounded admin metadata.
+            // Keep those cache endpoints registered through the original protocol.
+            return "REGISTER " + host + " " + servicePort + auth + "\n";
+        }
+        String nodeId = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(localNode.id().getBytes(StandardCharsets.UTF_8));
+        int httpPort = Math.max(0, runtimeValues.getOrDefault(HttpServer.HTTP_PORT, 0));
+        int replicationPort = Math.max(0, replicationServer.actualPort());
+        return "REGISTER_META " + host + " " + servicePort + auth + " " + nodeId + " " + httpPort
+                + " " + clusterConfig.replication().advertiseHost() + " " + replicationPort + "\n";
     }
 
     private final class RegistrationAttempt {

@@ -1,5 +1,6 @@
 package com.cancache.agent.service;
 
+import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.NodeStats;
 import com.cancache.agent.model.UpstreamAddress;
 import com.cancache.agent.model.UpstreamState;
@@ -48,6 +49,15 @@ public class UpstreamRegistry {
     }
 
     public synchronized NodeStats register(String host, int port, long ttlMillis, int maxRegisteredNodes) {
+        return register(host, port, ttlMillis, maxRegisteredNodes, null);
+    }
+
+    public synchronized NodeStats register(
+            String host,
+            int port,
+            long ttlMillis,
+            int maxRegisteredNodes,
+            InstanceMetadata metadata) {
         UpstreamAddress address = UpstreamAddress.of(host, port);
         String key = address.toString();
         if (!registeredUntilEpochMillis.containsKey(key)
@@ -59,12 +69,22 @@ public class UpstreamRegistry {
         long ttl = Math.max(1000L, ttlMillis);
         long expiresAt = ttl > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + ttl;
         registeredUntilEpochMillis.put(key, expiresAt);
+        node.register(metadata, now, expiresAt);
         return node;
     }
 
     public synchronized void cleanupExpiredRegistrations() {
         long now = currentTimeMillis.getAsLong();
-        registeredUntilEpochMillis.entrySet().removeIf(e -> e.getValue() <= now);
+        registeredUntilEpochMillis.entrySet().removeIf(entry -> {
+            if (entry.getValue() > now) {
+                return false;
+            }
+            NodeStats node = nodes.get(entry.getKey());
+            if (node != null) {
+                node.clearRegistrationMetadata();
+            }
+            return true;
+        });
         pruneOrphans();
     }
 

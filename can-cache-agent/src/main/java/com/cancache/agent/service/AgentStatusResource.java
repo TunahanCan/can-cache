@@ -1,7 +1,11 @@
 package com.cancache.agent.service;
 
+import com.cancache.agent.config.AgentConfig;
 import com.cancache.agent.model.ConnectionRecord;
+import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.NodeStats;
+import io.quarkus.value.registry.ValueRegistry;
+import io.quarkus.vertx.http.HttpServer;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
@@ -30,6 +34,12 @@ public class AgentStatusResource {
 
     @Inject
     RegistrationService registrationService;
+
+    @Inject
+    AgentConfig config;
+
+    @Inject
+    ValueRegistry runtimeValues;
 
     @GET
     @Path("/instances")
@@ -64,11 +74,27 @@ public class AgentStatusResource {
                 metrics.dialFailures(),
                 metrics.failovers(),
                 metrics.idleTimeouts(),
-                registrationService.isListening()
+                registrationService.isListening(),
+                new AgentDetails(
+                        config.listen().host(),
+                        positivePort(proxyServer.actualPort()),
+                        config.registration().host(),
+                        positivePort(registrationService.actualPort()),
+                        positivePort(runtimeValues.getOrDefault(HttpServer.HTTP_PORT, 0)),
+                        config.selection().policy().name(),
+                        config.listen().maxConnections(),
+                        config.listen().maxPendingConnections(),
+                        config.timeouts().connect().toMillis(),
+                        config.timeouts().idle().toMillis(),
+                        config.health().interval().toMillis(),
+                        config.discovery().enabled(),
+                        config.discovery().dns(),
+                        config.registration().enabled())
         );
     }
 
     private InstanceStatus toInstance(NodeStats node) {
+        InstanceMetadata metadata = node.metadata();
         return new InstanceStatus(
                 node.address(),
                 node.state().name(),
@@ -80,7 +106,16 @@ public class AgentStatusResource {
                 node.errorCount(),
                 node.lastCheck(),
                 node.lastCheckAge().toSeconds(),
-                node.lastError()
+                node.lastError(),
+                metadata == null ? null : metadata.nodeId(),
+                node.upstreamAddress().host(),
+                node.upstreamAddress().port(),
+                metadata == null ? null : metadata.httpPort(),
+                metadata == null ? null : metadata.replicationHost(),
+                metadata == null ? null : metadata.replicationPort(),
+                node.registeredAt(),
+                node.lastRegistration(),
+                node.registrationExpiresAt()
         );
     }
 
@@ -118,7 +153,8 @@ public class AgentStatusResource {
             long dialFailures,
             long failovers,
             long idleTimeouts,
-            boolean registrationListening
+            boolean registrationListening,
+            AgentDetails agent
     ) {
     }
 
@@ -133,7 +169,38 @@ public class AgentStatusResource {
             long errorCount,
             Instant lastCheck,
             long lastCheckAgeSeconds,
-            String lastError
+            String lastError,
+            String nodeId,
+            String host,
+            int cachePort,
+            Integer httpPort,
+            String replicationHost,
+            Integer replicationPort,
+            Instant registeredAt,
+            Instant lastRegistration,
+            Instant registrationExpiresAt
+    ) {
+    }
+
+    static Integer positivePort(int port) {
+        return port > 0 && port <= 65535 ? port : null;
+    }
+
+    public record AgentDetails(
+            String host,
+            Integer proxyPort,
+            String registrationHost,
+            Integer registrationPort,
+            Integer httpPort,
+            String selectionPolicy,
+            int maxConnections,
+            int maxPendingConnections,
+            long connectTimeoutMillis,
+            long idleTimeoutMillis,
+            long healthIntervalMillis,
+            boolean discoveryEnabled,
+            String discoveryDns,
+            boolean registrationEnabled
     ) {
     }
 

@@ -1,17 +1,25 @@
 package com.cancache.agent.net;
 
 import com.cancache.agent.config.AppProperties;
+import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.coordination.ReplicationServer;
+import io.quarkus.value.registry.ValueRegistry;
+import io.quarkus.vertx.http.HttpServer;
 import io.vertx.core.Vertx;
 import io.vertx.core.net.NetServer;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CanCacheAgentConnectorRegistrationTest {
 
@@ -92,6 +100,107 @@ class CanCacheAgentConnectorRegistrationTest {
             connector.stop();
             vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    void metadataCommandShouldAdvertiseRuntimePortsAndEncodeNodeIdentity() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try {
+            AppProperties properties = metadataProperties();
+            CanCacheAgentConnector connector = new CanCacheAgentConnector(vertx, properties);
+            connector.localNode = node("cache düğümü <1>");
+            connector.replicationServer = new ReplicationServer(null, null, properties, null, vertx) {
+                @Override
+                public int actualPort() {
+                    return 29081;
+                }
+            };
+            connector.runtimeValues = runtimeHttpPort(28081);
+
+            String[] fields = connector.registrationLine("cache-node", 21212, "cache-token").strip().split(" ");
+            assertEquals(8, fields.length);
+            assertEquals("REGISTER_META", fields[0]);
+            assertEquals("cache-node", fields[1]);
+            assertEquals("21212", fields[2]);
+            assertEquals("cache-token", fields[3]);
+            assertEquals("cache düğümü <1>", new String(Base64.getUrlDecoder().decode(fields[4]), StandardCharsets.UTF_8));
+            assertEquals("28081", fields[5], "HTTP port must come from the bound runtime value");
+            assertEquals("replication-node", fields[6]);
+            assertEquals("29081", fields[7], "Replication port must come from the running listener");
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void metadataCommandShouldUseUnknownPortsUntilListenersAreAvailable() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try {
+            AppProperties properties = metadataProperties();
+            CanCacheAgentConnector connector = new CanCacheAgentConnector(vertx, properties);
+            connector.localNode = node("local-node");
+            connector.replicationServer = new ReplicationServer(null, null, properties, null, vertx);
+            connector.runtimeValues = runtimeHttpPort(0);
+
+            String command = connector.registrationLine("cache-node", 21212, "");
+            assertTrue(command.endsWith(" 0 replication-node 0\n"));
+            assertEquals(7, command.strip().split(" ").length, "Tokenless registration has no empty auth field");
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void nodeIdsOutsideMetadataLimitsShouldKeepLegacyRegistrationAvailable() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try {
+            AppProperties properties = metadataProperties();
+            CanCacheAgentConnector connector = new CanCacheAgentConnector(vertx, properties);
+            connector.replicationServer = new ReplicationServer(null, null, properties, null, vertx);
+            connector.runtimeValues = runtimeHttpPort(8081);
+            for (String id : new String[]{"x".repeat(129), " ", "bad\nnode"}) {
+                connector.localNode = node(id);
+                assertEquals("REGISTER cache-node 21212 cache-token\n",
+                        connector.registrationLine("cache-node", 21212, "cache-token"));
+            }
+        } finally {
+            vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Node<String, String> node(String id) {
+        return (Node<String, String>) Proxy.newProxyInstance(Node.class.getClassLoader(), new Class<?>[]{Node.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("id")) return id;
+                    throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static ValueRegistry runtimeHttpPort(int port) {
+        return (ValueRegistry) Proxy.newProxyInstance(ValueRegistry.class.getClassLoader(), new Class<?>[]{ValueRegistry.class},
+                (proxy, method, args) -> {
+                    assertEquals("getOrDefault", method.getName());
+                    assertEquals(HttpServer.HTTP_PORT, args[0]);
+                    return port;
+                });
+    }
+
+    private static AppProperties metadataProperties() {
+        AppProperties base = properties(1, "cache-token");
+        AppProperties.Replication replication = (AppProperties.Replication) Proxy.newProxyInstance(
+                AppProperties.Replication.class.getClassLoader(), new Class<?>[]{AppProperties.Replication.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "advertiseHost" -> "replication-node";
+                    case "port" -> 18081;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        AppProperties.Cluster cluster = (AppProperties.Cluster) Proxy.newProxyInstance(
+                AppProperties.Cluster.class.getClassLoader(), new Class<?>[]{AppProperties.Cluster.class},
+                (proxy, method, args) -> method.getName().equals("replication")
+                        ? replication : method.invoke(base.cluster(), args));
+        return (AppProperties) Proxy.newProxyInstance(AppProperties.class.getClassLoader(), new Class<?>[]{AppProperties.class},
+                (proxy, method, args) -> method.getName().equals("cluster") ? cluster : method.invoke(base, args));
     }
 
     private static AppProperties properties(int agentPort, String token) {

@@ -66,6 +66,10 @@ quarkus:
     # behind a trusted network boundary or authenticated reverse proxy.
     host: 127.0.0.1
     port: 8080
+    static-resources:
+      # The admin assets have stable URLs; always revalidate after deployment.
+      max-age: 0S
+      caching-enabled: false
   banner:
     enabled: true
   micrometer:
