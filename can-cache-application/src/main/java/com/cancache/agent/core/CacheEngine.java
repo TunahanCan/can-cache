@@ -262,6 +262,28 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         return set(key, value, null);
     }
 
+    /** Checks and stores under one segment lock, also when the key is absent. */
+    public boolean setIf(K key, V value, Duration ttl, java.util.function.Predicate<V> predicate) {
+        Objects.requireNonNull(key);
+        Objects.requireNonNull(predicate);
+        long startTime = System.nanoTime();
+        try {
+            long expireAt = calculateExpiration(ttl, System.currentTimeMillis());
+            int index = getSegmentIndex(key);
+            CacheValue replacement = new CacheValue(valueCodec.encode(value), expireAt);
+            boolean stored = segments[index].putIf(key, replacement, existing -> predicate.test(
+                    existing == null || existing.expired(System.currentTimeMillis())
+                            ? null : valueCodec.decode(existing.value())));
+            if (stored) {
+                if (expireAt > NO_EXPIRATION) expirationQueue.offer(new ExpiringKey(key, index, expireAt));
+                publishEvent("keyspace:set", key);
+            }
+            return stored;
+        } finally {
+            recordTiming(setTimer, startTime);
+        }
+    }
+
     /**
      * Önbelleğe değer ekler.
      *
@@ -321,7 +343,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
 
             // Süre dolmuş mu kontrol et
             if (cacheValue.expired(System.currentTimeMillis())) {
-                delete(key);
+                getSegment(key).removeIfMatches(key, cacheValue.expireAtMillis());
                 incrementCounter(missCounter);
                 return null;
             }

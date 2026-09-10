@@ -12,10 +12,17 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AntiEntropyRepairerTest
@@ -100,6 +107,153 @@ class AntiEntropyRepairerTest
         );
     }
 
+    @Test
+    void shouldPropagateVersionedTombstonesOverOlderLiveValues()
+    {
+        String live = new ReplicaRecord(10, "node-a", 0, "old").encode();
+        String tombstone = new ReplicaRecord(20, "node-a", 0, null).encode();
+        engine.set("clientKey", tombstone);
+        replica1.preset(live);
+
+        repairer.runOnce();
+
+        assertAll(
+                () -> assertEquals(tombstone, replica1.storedValue()),
+                () -> assertEquals(tombstone, replica2.storedValue()),
+                () -> assertNull(ReplicaRecord.liveValue(replica1.storedValue())),
+                () -> assertEquals(2L, metrics.counter("anti_entropy_repairs_total").get())
+        );
+    }
+
+    @Test
+    void shouldKeepNewerRemoteVersionsWhenTheLocalSnapshotIsStale()
+    {
+        String stale = new ReplicaRecord(10, "node-a", 0, "old").encode();
+        String current = new ReplicaRecord(20, "node-b", 0, "new").encode();
+        String tombstone = new ReplicaRecord(30, "node-b", 0, null).encode();
+        engine.set("clientKey", stale);
+        replica1.preset(current);
+        replica2.preset(tombstone);
+
+        repairer.runOnce();
+
+        assertAll(
+                () -> assertEquals(current, replica1.storedValue()),
+                () -> assertEquals(tombstone, replica2.storedValue()),
+                () -> assertEquals(0L, metrics.counter("anti_entropy_repairs_total").get())
+        );
+    }
+
+    @Test
+    void shouldCompareTheObservedLegacyValueBeforeRepairingAnExpiredReplica()
+    {
+        String source = encodedValue("source", 0, 10, 0);
+        String expired = encodedValue("expired", 0, 9, System.currentTimeMillis() - 1_000);
+        String concurrent = encodedValue("concurrent-write", 0, 11, 0);
+        engine.set("clientKey", source);
+        replica1.preset(expired);
+        // Force a writer to win after the repair reads the expired value.
+        replica1.beforeCompareAndSet = () -> replica1.preset(concurrent);
+
+        repairer.runOnce();
+
+        assertAll(
+                () -> assertEquals(expired, replica1.lastExpected),
+                () -> assertEquals(concurrent, replica1.storedValue()),
+                () -> assertEquals(source, replica2.storedValue()),
+                () -> assertEquals(1L, metrics.counter("anti_entropy_repairs_total").get())
+        );
+    }
+
+    @Test
+    void shouldFinishEveryKeyAndReplicaWhenHealthyChecksExhaustTheBudget()
+    {
+        List<String> keys = populateKeys();
+        String healthyKey = keys.getFirst();
+        String healthyValue = encodedValue("value-" + healthyKey, 0, 11L, 0L);
+        replica1.set(healthyKey, healthyValue, null);
+        replica2.set(healthyKey, healthyValue, null);
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 1, 0);
+
+        for (int run = 0; run < keys.size() * 2; run++) {
+            int previousChecks = replica1.getCalls + replica2.getCalls;
+            repairer.runOnce();
+            assertEquals(previousChecks + 1, replica1.getCalls + replica2.getCalls);
+        }
+
+        for (String key : keys) {
+            assertEquals(engine.get(key), replica1.values.get(key));
+            assertEquals(engine.get(key), replica2.values.get(key));
+        }
+
+        // Completing a sweep must allow the same keys to be checked again later.
+        replica2.delete(healthyKey);
+        for (int run = 0; run < keys.size() * 2; run++) {
+            repairer.runOnce();
+        }
+        assertEquals(engine.get(healthyKey), replica2.values.get(healthyKey));
+    }
+
+    @Test
+    void shouldContinueWithUnfinishedKeysAfterTheRateLimitResets()
+    {
+        List<String> keys = populateKeys();
+        AtomicLong nanoTime = new AtomicLong();
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 100, 1, nanoTime::get);
+
+        for (int run = 0; run < keys.size(); run++) {
+            repairer.runOnce();
+            assertEquals((run + 1) * 2, replica1.getCalls + replica2.getCalls);
+            assertEquals(run + 1, replica1.values.size());
+            assertEquals(run + 1, replica2.values.size());
+
+            repairer.runOnce();
+            assertEquals((run + 1) * 2, replica1.getCalls + replica2.getCalls,
+                    "another run cannot bypass the repair rate");
+            nanoTime.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        }
+        for (String key : keys) {
+            assertEquals(engine.get(key), replica1.values.get(key));
+            assertEquals(engine.get(key), replica2.values.get(key));
+        }
+    }
+
+    @Test
+    void shouldRefreshDeferredValuesAndDiscardDeletedKeys()
+    {
+        List<String> keys = populateKeys();
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 2, 0);
+        repairer.runOnce();
+        assertEquals(1, replica1.values.size());
+
+        List<String> deferred = keys.stream().filter(key -> !replica1.values.containsKey(key)).toList();
+        String updatedKey = deferred.getFirst();
+        String deletedKey = deferred.getLast();
+        String updatedValue = encodedValue("updated", 0, 42L, 0L);
+        engine.set(updatedKey, updatedValue);
+        engine.delete(deletedKey);
+
+        repairer.runOnce();
+
+        assertAll(
+                () -> assertEquals(updatedValue, replica1.values.get(updatedKey)),
+                () -> assertEquals(updatedValue, replica2.values.get(updatedKey)),
+                () -> assertNull(replica1.values.get(deletedKey)),
+                () -> assertNull(replica2.values.get(deletedKey)),
+                () -> assertEquals(4, replica1.getCalls + replica2.getCalls)
+        );
+    }
+
+    private List<String> populateKeys()
+    {
+        for (String key : List.of("key-a", "key-b", "key-c")) {
+            engine.set(key, encodedValue("value-" + key, 0, 11L, 0L));
+        }
+        List<String> keys = new ArrayList<>();
+        engine.forEachEntry((key, value, expireAt) -> keys.add(key));
+        return keys;
+    }
+
     private static byte[] bytes(String value)
     {
         return value.getBytes(StandardCharsets.UTF_8);
@@ -136,8 +290,11 @@ class AntiEntropyRepairerTest
     private static final class FakeNode implements Node<String, String>
     {
         private final String id;
-        private String storedValue;
+        private final Map<String, String> values = new HashMap<>();
         private Duration lastTtl;
+        private int getCalls;
+        private Runnable beforeCompareAndSet;
+        private String lastExpected;
 
         private FakeNode(String id)
         {
@@ -146,12 +303,12 @@ class AntiEntropyRepairerTest
 
         void preset(String value)
         {
-            storedValue = value;
+            values.put("clientKey", value);
         }
 
         String storedValue()
         {
-            return storedValue;
+            return values.get("clientKey");
         }
 
         Duration lastTtl()
@@ -162,7 +319,7 @@ class AntiEntropyRepairerTest
         @Override
         public boolean set(String key, String value, Duration ttl)
         {
-            storedValue = value;
+            values.put(key, value);
             lastTtl = ttl;
             return true;
         }
@@ -170,13 +327,14 @@ class AntiEntropyRepairerTest
         @Override
         public String get(String key)
         {
-            return storedValue;
+            getCalls++;
+            return values.get(key);
         }
 
         @Override
         public boolean delete(String key)
         {
-            storedValue = null;
+            values.remove(key);
             return true;
         }
 
@@ -187,9 +345,19 @@ class AntiEntropyRepairerTest
         }
 
         @Override
+        public synchronized boolean compareAndSet(String key, String expected, String value, Duration ttl) {
+            lastExpected = expected;
+            Runnable action = beforeCompareAndSet;
+            beforeCompareAndSet = null;
+            if (action != null) action.run();
+            if (!java.util.Objects.equals(values.get(key), expected)) return false;
+            return set(key, value, ttl);
+        }
+
+        @Override
         public void clear()
         {
-            storedValue = null;
+            values.clear();
         }
 
         @Override

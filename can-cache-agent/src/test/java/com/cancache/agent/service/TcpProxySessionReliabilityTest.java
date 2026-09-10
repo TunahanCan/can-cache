@@ -11,6 +11,9 @@ import io.vertx.core.net.NetServerOptions;
 import io.vertx.core.net.NetSocket;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -21,8 +24,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TcpProxySessionReliabilityTest {
@@ -56,6 +61,67 @@ class TcpProxySessionReliabilityTest {
             assertEquals(0, fixture.node.activeConn());
             assertEquals(0, fixture.streamFailureEventCount());
         }
+    }
+
+    @Test
+    void upstreamEofShouldDeliverEveryByteToASlowDownstream() throws Exception {
+        try (ProxyFixture fixture = ProxyFixture.start(Duration.ofSeconds(5));
+             Socket downstream = new Socket()) {
+            downstream.setReceiveBufferSize(1024);
+            downstream.setSoTimeout(10_000);
+            downstream.connect(new InetSocketAddress("127.0.0.1", fixture.proxy.actualPort()));
+            NetSocket upstream = fixture.acceptedUpstreams.poll(5, TimeUnit.SECONDS);
+            assertNotNull(upstream, "proxy did not connect to upstream");
+            awaitCondition(() -> fixture.node.activeConn() == 1, "session did not become active");
+
+            byte[] payload = largePayload();
+            upstream.write(Buffer.buffer(payload)).compose(ignored -> upstream.end())
+                    .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            // Let the proxy encounter backpressure and EOF before the client reads.
+            Thread.sleep(50);
+
+            assertArrayEquals(payload, downstream.getInputStream().readAllBytes());
+            awaitCondition(() -> fixture.proxy.activeSessions() == 0, "session did not close after EOF");
+            assertEquals(payload.length, fixture.metrics.bytesOut());
+            assertEquals(0, fixture.node.activeConn());
+            assertEquals(0, fixture.streamFailureEventCount());
+        }
+    }
+
+    @Test
+    void downstreamEofShouldDeliverEveryByteToASlowUpstream() throws Exception {
+        try (ProxyFixture fixture = ProxyFixture.start(Duration.ofSeconds(5), false, 16_384);
+             Socket downstream = new Socket()) {
+            downstream.connect(new InetSocketAddress("127.0.0.1", fixture.proxy.actualPort()));
+            NetSocket upstream = fixture.acceptedUpstreams.poll(5, TimeUnit.SECONDS);
+            assertNotNull(upstream, "proxy did not connect to upstream");
+            awaitCondition(() -> fixture.node.activeConn() == 1, "session did not become active");
+
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            CompletableFuture<byte[]> upstreamEnded = new CompletableFuture<>();
+            upstream.handler(buffer -> received.writeBytes(buffer.getBytes()));
+            upstream.endHandler(ignored -> upstreamEnded.complete(received.toByteArray()));
+            upstream.exceptionHandler(upstreamEnded::completeExceptionally);
+            byte[] payload = largePayload();
+            downstream.getOutputStream().write(payload);
+            downstream.shutdownOutput();
+            Thread.sleep(50);
+            upstream.resume();
+
+            assertArrayEquals(payload, upstreamEnded.get(10, TimeUnit.SECONDS));
+            awaitCondition(() -> fixture.proxy.activeSessions() == 0, "session did not close after EOF");
+            assertEquals(payload.length, fixture.metrics.bytesIn());
+            assertEquals(0, fixture.node.activeConn());
+            assertEquals(0, fixture.streamFailureEventCount());
+        }
+    }
+
+    private static byte[] largePayload() {
+        byte[] payload = new byte[1_048_576];
+        for (int index = 0; index < payload.length; index++) {
+            payload[index] = (byte) (index * 31);
+        }
+        return payload;
     }
 
     @Test
@@ -190,8 +256,15 @@ class TcpProxySessionReliabilityTest {
         }
 
         static ProxyFixture start(Duration shutdownGrace, boolean resetOnClose) throws Exception {
+            return start(shutdownGrace, resetOnClose, 0);
+        }
+
+        static ProxyFixture start(Duration shutdownGrace, boolean resetOnClose, int receiveBufferSize) throws Exception {
             Vertx vertx = Vertx.vertx();
             NetServerOptions upstreamOptions = new NetServerOptions();
+            if (receiveBufferSize > 0) {
+                upstreamOptions.setReceiveBufferSize(receiveBufferSize);
+            }
             if (resetOnClose) {
                 upstreamOptions.setSoLinger(0);
             }

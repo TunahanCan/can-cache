@@ -514,7 +514,7 @@ public class CoordinationService implements AutoCloseable {
                     }
                     ttl = Duration.ofMillis(ttlMillis);
                 }
-                localNode.set(key, value, ttl);
+                localNode.apply(key, value, ttl);
             }
             success = true;
         } catch (IOException e) {

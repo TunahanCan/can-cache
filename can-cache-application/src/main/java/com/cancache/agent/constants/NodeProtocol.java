@@ -5,6 +5,13 @@ public interface NodeProtocol
     // 'S' komutu, remote node'a gelen veriyi SET işlemi ile saklamak için gönderilir.
      byte CMD_SET = 'S';
 
+    // Version-checked replication write; uses the SET request layout.
+    byte CMD_APPLY = 'P';
+
+    // Exact-value CAS: keyLen, valueLen, expectedLen (-1 = null), expireAt,
+    // followed by UTF-8 key, expected value (when non-null), and new value.
+    byte CMD_COMPARE_VALUE = 'V';
+
     // 'X' komutu, Compare-And-Swap (CAS) operasyonu için kullanılır.
      byte CMD_CAS = 'X';
 

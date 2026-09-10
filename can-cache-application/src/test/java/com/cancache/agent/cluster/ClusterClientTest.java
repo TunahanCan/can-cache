@@ -296,7 +296,8 @@ class ClusterClientTest
         void shouldReturnTrueWithQuorumOnDelete()
         {
             // Given
-            replica2.failNextDelete();
+            assertTrue(client.set("clientKey", "value", null));
+            replica2.failNextSet();
 
             // When
             boolean result = client.delete("clientKey");
@@ -313,8 +314,9 @@ class ClusterClientTest
         void shouldReturnFalseWithoutQuorumOnDelete()
         {
             // Given
-            leader.failNextDelete();
-            replica1.failNextDelete();
+            assertTrue(client.set("clientKey", "value", null));
+            leader.failNextSet();
+            replica1.failNextSet();
 
             // When
             boolean result = client.delete("clientKey");
@@ -336,14 +338,15 @@ class ClusterClientTest
         void shouldReturnTrueWithQuorumOnCompareAndSwap()
         {
             // Given
-            replica2.failNextCas();
+            assertTrue(client.set("clientKey", encodedValue("old", 0, 1L, 0), null));
+            replica2.failNextSet();
 
             // When
             boolean result = client.compareAndSwap("clientKey", "v", 1L, Duration.ofSeconds(1));
 
             // Then
             assertTrue(result, "CAS should succeed when quorum is met");
-            assertEquals(0, handoff.pendingFor(replica2.id()), "No hinted handoff queue expected for CAS"); // Wait, the original assertion checks for 0 here
+            assertEquals(1, handoff.pendingFor(replica2.id()), "A failed replica receives the already committed CAS record");
         }
 
         /**
@@ -353,16 +356,15 @@ class ClusterClientTest
         void shouldThrowWhenLeaderFailsOnCompareAndSwap()
         {
             // Given
-            leader.throwNextCas();
-            replica1.failNextCas();
-            replica2.failNextCas();
+            assertTrue(client.set("clientKey", encodedValue("old", 0, 1L, 0), null));
+            leader.throwNextGet();
 
             // When
             RuntimeException ex = assertThrows(RuntimeException.class, () -> client.compareAndSwap("clientKey", "v", 1L, null), "Exception expected when CAS quorum fails");
 
             // Then
-            assertTrue(ex.getMessage().contains("cas"), "Exception message should indicate a CAS failure");
-            assertEquals(1, handoff.pendingFor(leader.id()), "Hinted handoff queued for leader (as per original logic)");
+            assertTrue(ex.getMessage().contains("Primary unavailable"));
+            assertEquals(0, handoff.pendingFor(leader.id()), "An uncommitted CAS must never be replayed later");
         }
     }
 

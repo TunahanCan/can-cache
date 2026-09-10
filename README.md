@@ -41,6 +41,14 @@
    - Metrics are exported with Micrometer/Prometheus (`/metrics`).
    - Cluster membership and failure detection run via multicast heartbeat settings under `app.cluster.discovery.*`.
 
+Replicated writes carry ordered versions and deletion markers. `ADD` and `CAS` are admitted atomically at the
+key's primary; repairs and hinted handoff cannot replace newer retained versions. The internal `P`/`V`
+replication commands require cache nodes to run the same build; the memcached client protocol is unchanged.
+Versioned reads compare the reachable replicas' versions, including deletion markers; strict quorum reads
+require a majority of replica responses. This adds replica reads compared with the old first-hit FAST path.
+Deletion and expired-version markers remain in the bounded in-memory cache until eviction, clear or restart,
+so deletion protection is limited to that retention period and is not durable.
+
 ### Quick start
 
 Requirements: Java 25 + Gradle Wrapper.
@@ -95,15 +103,39 @@ Open `http://localhost:8080/agent/` for the live dashboard. Health and Prometheu
 The HTTP operations surface binds to loopback by default. Put it behind an authenticated reverse proxy before
 exposing it outside a trusted host or network.
 
-Run one local agent + two local cache nodes:
+Run one local agent + three local cache nodes (Bash, Python 3 and JDK 25 required):
 
 ```bash
 ./local-setup.sh start
 ./local-setup.sh status
 ./local-setup.sh test
 # connect client to 127.0.0.1:11211
+./local-setup.sh logs
+# Ctrl-C stops following logs; the stack keeps running
+./local-setup.sh restart
 ./local-setup.sh stop
 ```
+
+`start` packages both applications in one incremental Gradle invocation, waits until all three nodes are healthy
+and have discovered one another, then verifies `add/get/set/delete` through the agent and reads from every node.
+The test uses a unique key with a 60-second TTL and never flushes existing data. Repeating `start` checks the
+running stack; `restart` rebuilds and replaces it. A failed start cleans up the processes it launched.
+
+All TCP endpoints bind to `127.0.0.1`:
+
+| Service | Client TCP | HTTP | Replication TCP |
+| --- | --- | --- | --- |
+| Agent | 11211 | 8080 | — |
+| Cache 1 | 11212 | 8081 | 18081 |
+| Cache 2 | 11213 | 8082 | 18082 |
+| Cache 3 | 11214 | 8083 | 18083 |
+
+Agent registration uses TCP `11311`. Cluster discovery requires multicast support and uses group `239.255.77.77`
+on UDP `45566`, separate from the default cluster. Open `http://127.0.0.1:8080/agent/` for the dashboard.
+Process logs and PID files are stored separately under `.local-runtime/`.
+The script finds Java 25 in `JAVA_HOME`, `PATH`, SDKMAN or Gradle installations; override it with
+`JAVA_BIN=/path/to/jdk-25/bin/java ./local-setup.sh start`. Use `SKIP_BUILD=1 ./local-setup.sh start` to reuse
+existing packaged builds. If another process owns a required port, startup fails before launching anything.
 
 ### Documentation index
 
@@ -142,6 +174,14 @@ Run one local agent + two local cache nodes:
    - Dayanıklılık bellek içidir; süreç yeniden başlatılırsa veri kaybolur ve istemci yeniden doldurmalıdır.
    - Metrikler Micrometer/Prometheus ile `/metrics` altında sunulur.
    - Küme üyeliği ve hata tespiti `app.cluster.discovery.*` multicast heartbeat ayarlarıyla yapılır.
+
+Replike edilen yazmalar sıralanabilir sürümler ve silme işaretleri taşır. `ADD` ve `CAS`, anahtarın birincil
+node'unda atomik olarak kabul edilir; onarım ve hinted handoff, saklanan daha yeni sürümleri ezemez.
+İç replikasyondaki `P`/`V` komutları nedeniyle cache node'ları aynı derlemeyi çalıştırmalıdır; memcached istemci
+protokolü değişmez. Sürümlü okumalar, silme işaretleri dahil erişilebilir replikaların sürümlerini karşılaştırır;
+strict quorum okumaları replikaların çoğunluğundan yanıt gerektirir. Bu, eski ilk eşleşmede dönen FAST yoluna
+göre ek replika okumaları getirir. Silme ve süresi dolmuş sürüm işaretleri, kapasitesi sınırlı bellek içi cache'te eviction,
+clear veya yeniden başlatmaya kadar tutulur. Silme koruması bu saklama süresiyle sınırlıdır, kalıcı değildir.
 
 ### Hızlı başlangıç
 
@@ -197,15 +237,41 @@ Canlı panel için `http://localhost:8080/agent/` adresini açın. Sağlık ve P
 HTTP operasyon yüzeyi varsayılan olarak yalnız loopback üzerinde dinler. Güvenilir host veya ağ dışına açmadan
 önce kimlik doğrulamalı bir reverse proxy arkasına alın.
 
-Localde 1 agent + 2 cache node ayağa kaldırma:
+Localde 1 agent + 3 cache node ayağa kaldırma (Bash, Python 3 ve JDK 25 gerekir):
 
 ```bash
 ./local-setup.sh start
 ./local-setup.sh status
 ./local-setup.sh test
 # istemciyi 127.0.0.1:11211 adresine bağla
+./local-setup.sh logs
+# Ctrl-C log takibini durdurur; servisler çalışmaya devam eder
+./local-setup.sh restart
 ./local-setup.sh stop
 ```
+
+`start`, iki uygulamayı tek bir artımlı Gradle çağrısıyla paketler; üç node sağlıklı olana ve birbirini keşfedene
+kadar bekler. Ardından agent üzerinden `add/get/set/delete` işlemlerini ve her node üzerinden okumayı doğrular.
+Test, 60 saniye TTL'li benzersiz bir anahtar kullanır ve mevcut verileri topluca silmez. Tekrar `start` çağrısı
+çalışan sistemi kontrol eder; `restart` yeniden derleyip süreçleri yeniler. Başlatma başarısız olursa yeni açılan
+süreçler kapatılır.
+
+Bütün TCP uçları `127.0.0.1` üzerinde dinler:
+
+| Servis | İstemci TCP | HTTP | Replikasyon TCP |
+| --- | --- | --- | --- |
+| Agent | 11211 | 8080 | — |
+| Cache 1 | 11212 | 8081 | 18081 |
+| Cache 2 | 11213 | 8082 | 18082 |
+| Cache 3 | 11214 | 8083 | 18083 |
+
+Agent kaydı TCP `11311` kullanır. Küme keşfi multicast desteği gerektirir; varsayılan kümeden ayrı olarak
+`239.255.77.77` grubunda UDP `45566` kullanılır. Panel: `http://127.0.0.1:8080/agent/`.
+Her sürecin log ve PID dosyaları `.local-runtime/` altında ayrı tutulur.
+Script, Java 25'i `JAVA_HOME`, `PATH`, SDKMAN veya Gradle kurulumlarında bulur. Elle seçmek için
+`JAVA_BIN=/path/to/jdk-25/bin/java ./local-setup.sh start` kullanın. Mevcut paketleri derlemeden çalıştırmak için
+`SKIP_BUILD=1 ./local-setup.sh start` kullanılabilir. Gerekli portlardan biri başka süreçte kullanılıyorsa
+başlatma, yeni süreç açılmadan hata verir.
 
 ### Doküman dizini
 

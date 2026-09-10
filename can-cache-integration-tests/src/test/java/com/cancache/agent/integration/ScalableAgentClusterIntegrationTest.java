@@ -47,8 +47,8 @@ class ScalableAgentClusterIntegrationTest
         Assumptions.assumeTrue(rawAppCount != null && !rawAppCount.isBlank(),
                 "CAN_CACHE_APP_COUNT must be provided by the scalable Docker integration environment");
         appCount = Integer.parseInt(rawAppCount.trim());
-        Assumptions.assumeTrue(List.of(2, 4, 8, 16).contains(appCount),
-                "Scalable integration test expects APP_COUNT to be one of 2, 4, 8, or 16");
+        Assumptions.assumeTrue(List.of(2, 3, 4, 8, 16).contains(appCount),
+                "Scalable integration test expects APP_COUNT to be one of 2, 3, 4, 8, or 16");
 
         eventualTimeout = Duration.ofSeconds(envInt("CAN_CACHE_WAIT_TIMEOUT_SECONDS", 180));
         agentCacheEndpoint = IntegrationEnvironment.requireCacheEndpoint();
@@ -272,7 +272,7 @@ class ScalableAgentClusterIntegrationTest
         while (matcher.find()) {
             String object = matcher.group();
             String address = stringField(object, "address");
-            if (address == null || !address.startsWith("can-cache-app-")) {
+            if (address == null || !expectedAddresses().contains(address)) {
                 continue;
             }
             instances.put(address, new InstanceSnapshot(
@@ -288,11 +288,7 @@ class ScalableAgentClusterIntegrationTest
 
     private static List<String> expectedAddresses()
     {
-        List<String> addresses = new ArrayList<>(appCount);
-        for (int i = 1; i <= appCount; i++) {
-            addresses.add("can-cache-app-" + i + ":11212");
-        }
-        return addresses;
+        return directApps.stream().map(IntegrationEnvironment.CacheEndpoint::toString).toList();
     }
 
     private static List<String> expectedAgentAddresses()

@@ -50,6 +50,15 @@ final class CacheSegment<K>
         return putInternal(key, v, true);
     }
 
+    boolean putIf(K key, CacheValue value, java.util.function.Predicate<CacheValue> predicate) {
+        lock.lock();
+        try {
+            CacheValue existing = map.get(key);
+            if (!predicate.test(existing)) return false;
+            return putInternal(key, value, false);
+        } finally { lock.unlock(); }
+    }
+
     private boolean putInternal(K key, CacheValue v, boolean force) {
         lock.lock();
         try {

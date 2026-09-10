@@ -6,6 +6,7 @@ import com.cancache.agent.cluster.ConsistentHashRing;
 import com.cancache.agent.cluster.HashFn;
 import com.cancache.agent.cluster.HintedHandoffService;
 import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.cluster.coordination.CoordinationService;
 import com.cancache.agent.codec.StringCodec;
 import com.cancache.agent.core.CacheEngine;
@@ -174,6 +175,16 @@ public class AppConfig {
             @Override
             public String get(String k) {
                 return engine.get(k);
+            }
+
+            @Override
+            public boolean apply(String k, String v, Duration ttl) {
+                return engine.setIf(k, v, ttl, current -> ReplicaRecord.mayApply(current, v));
+            }
+
+            @Override
+            public boolean compareAndSet(String k, String expected, String v, Duration ttl) {
+                return engine.setIf(k, v, ttl, current -> java.util.Objects.equals(current, expected));
             }
 
             @Override

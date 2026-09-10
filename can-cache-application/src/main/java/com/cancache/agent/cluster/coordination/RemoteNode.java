@@ -103,11 +103,22 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     @Override
     public boolean set(String key, String value, Duration ttl)
     {
+        return store(NodeProtocol.CMD_SET, key, value, ttl);
+    }
+
+    @Override
+    public boolean apply(String key, String value, Duration ttl)
+    {
+        return store(NodeProtocol.CMD_APPLY, key, value, ttl);
+    }
+
+    private boolean store(byte command, String key, String value, Duration ttl)
+    {
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
         byte[] valueBytes = value.getBytes(StandardCharsets.UTF_8);
         long expireAt = expiryMillis(ttl);
         Buffer request = Buffer.buffer(1 + 4 + 4 + 8 + keyBytes.length + valueBytes.length)
-                .appendByte(NodeProtocol.CMD_SET)
+                .appendByte(command)
                 .appendInt(keyBytes.length)
                 .appendInt(valueBytes.length)
                 .appendLong(expireAt)
@@ -116,6 +127,26 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         return execute(connection -> send(connection, request,
                 new BooleanResponseParser(NodeProtocol.RESP_TRUE,
                 NodeProtocol.RESP_FALSE)));
+    }
+
+    @Override
+    public boolean compareAndSet(String key, String expected, String value, Duration ttl)
+    {
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        byte[] valueBytes = value.getBytes(StandardCharsets.UTF_8);
+        byte[] expectedBytes = expected == null ? new byte[0] : expected.getBytes(StandardCharsets.UTF_8);
+        Buffer request = Buffer.buffer(1 + 4 + 4 + 4 + 8
+                + keyBytes.length + expectedBytes.length + valueBytes.length)
+                .appendByte(NodeProtocol.CMD_COMPARE_VALUE)
+                .appendInt(keyBytes.length)
+                .appendInt(valueBytes.length)
+                .appendInt(expected == null ? -1 : expectedBytes.length)
+                .appendLong(expiryMillis(ttl))
+                .appendBytes(keyBytes)
+                .appendBytes(expectedBytes)
+                .appendBytes(valueBytes);
+        return execute(connection -> send(connection, request,
+                new BooleanResponseParser(NodeProtocol.RESP_TRUE, NodeProtocol.RESP_FALSE)));
     }
 
     @Override

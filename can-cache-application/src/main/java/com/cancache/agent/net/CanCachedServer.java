@@ -53,7 +53,7 @@ public class CanCachedServer implements AutoCloseable
     private final int maxCasRetries;
     private final CacheEngine<String, String> localEngine;
 
-    private final AtomicLong casCounter = new AtomicLong(1L);
+    private static final java.security.SecureRandom CAS_RANDOM = new java.security.SecureRandom();
     private final AtomicLong cmdGet = new AtomicLong();
     private final AtomicLong cmdSet = new AtomicLong();
     private final AtomicLong cmdTouch = new AtomicLong();
@@ -242,24 +242,14 @@ public class CanCachedServer implements AutoCloseable
             existing = null;
         }
 
-        if (Duration.ZERO.equals(ttl)) {
-            if (existing != null && clusterClient.delete(key)) {
-                decrementCurrItems();
-            }
-            return pending.noreply() ? CommandResult.continueWithoutResponse() : handleSimpleLine("STORED");
-        }
-
         if (pending.isCas()) {
             return handleCasCommand(key, valueBytes, pending.flags(), ttl, pending.casUnique(), pending.noreply(), existing);
         }
 
         switch (pending.command()) {
             case CanCachedProtocol.ADD -> {
-                if (existing != null) {
-                    return pending.noreply() ? CommandResult.continueWithoutResponse() : handleSimpleLine("NOT_STORED");
-                }
                 StoredValueCodec.StoredValue entry = new StoredValueCodec.StoredValue(valueBytes, pending.flags(), nextCas(), computeExpireAt(ttl));
-                if (!storeEntry(key, entry, ttl)) {
+                if (!clusterClient.add(key, StoredValueCodec.encode(entry), ttl)) {
                     return pending.noreply() ? CommandResult.continueWithoutResponse() : handleSimpleLine("NOT_STORED");
                 }
                 incrementItems();
@@ -640,12 +630,7 @@ public class CanCachedServer implements AutoCloseable
         }
         StoredValueCodec.StoredValue entry = StoredValueCodec.decode(encoded);
         long now = System.currentTimeMillis();
-        if (entry.expired(now)) {
-            if (clusterClient.delete(key)) {
-                decrementCurrItems();
-            }
-            return null;
-        }
+        if (entry.expired(now)) return null;
         return entry;
     }
 
@@ -655,18 +640,14 @@ public class CanCachedServer implements AutoCloseable
         if (effectiveTtl == null) {
             effectiveTtl = ttlFromExpireAt(entry.expireAt());
         }
-        if (effectiveTtl != null && effectiveTtl.isZero()) {
-            if (clusterClient.delete(key)) {
-                decrementCurrItems();
-            }
-            return true;
-        }
         return clusterClient.set(key, StoredValueCodec.encode(entry), effectiveTtl);
     }
 
     private long nextCas()
     {
-        return casCounter.updateAndGet(prev -> prev == Long.MAX_VALUE ? 1L : prev + 1L);
+        long token;
+        do { token = CAS_RANDOM.nextLong() & Long.MAX_VALUE; } while (token == 0);
+        return token;
     }
 
     private long computeExpireAt(Duration ttl)

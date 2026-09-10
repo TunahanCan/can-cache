@@ -18,7 +18,7 @@ public record SetHint(String key, String value, Duration ttl) implements Hint
     @Override
     public boolean replay(Node<String, String> node)
     {
-        return node.set(key, value, ttl);
+        return node.apply(key, value, ttl);
     }
 
     @Override

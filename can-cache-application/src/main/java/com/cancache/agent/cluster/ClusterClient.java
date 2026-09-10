@@ -109,70 +109,126 @@ public final class ClusterClient implements AutoCloseable
     public boolean set(String key, String value, Duration ttl)
     {
         List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) {
+        if (nodes.isEmpty()) return false;
+        List<ReplicaRead> reads = readAll(key, nodes);
+        String record = ReplicaRecord.create(value, ttl, newestRevision(reads)).encode();
+        return replicate(key, record, nodes, null);
+    }
+
+    /** Admission is serialized at the key's primary, shared by all entry servers. */
+    public boolean add(String key, String value, Duration ttl)
+    {
+        return conditionalWrite(key, value, ttl, null, true);
+    }
+
+    private boolean conditionalWrite(String key, String value, Duration ttl, Long expectedCas, boolean absent)
+    {
+        List<Node<String, String>> nodes = replicas(key);
+        if (nodes.isEmpty()) return false;
+        Node<String, String> primary = nodes.getFirst();
+        List<ReplicaRead> reads = readAll(key, nodes);
+        ReplicaRead primaryRead = reads.getFirst();
+        if (!primaryRead.reachable()) throw new IllegalStateException("Primary unavailable for conditional write");
+        String newest = newestRecord(reads);
+        if (absent && newest == null && reads.stream().anyMatch(read -> ReplicaRecord.liveValue(read.value()) != null)) {
             return false;
         }
-        int quorum = majority(nodes.size());
+        if (newest != null && !Objects.equals(newest, primaryRead.value())) {
+            primary.apply(key, newest, null);
+        }
+        String current = primary.get(key);
+        String live = ReplicaRecord.liveValue(current);
+        if (absent ? live != null : live == null || StoredValueCodec.decode(live).cas() != expectedCas) {
+            return false;
+        }
+        ReplicaRecord previous = ReplicaRecord.decode(current);
+        String record = ReplicaRecord.create(value, ttl,
+                Math.max(newestRevision(reads), previous == null ? 0 : previous.revision())).encode();
+        if (!primary.compareAndSet(key, current, record, null)) return false;
+        return replicate(key, record, nodes, primary);
+    }
+
+    private boolean replicate(String key, String record, List<Node<String, String>> nodes,
+                              Node<String, String> alreadyWritten)
+    {
         int successes = 0;
         RuntimeException leaderFailure = null;
-
         for (int i = 0; i < nodes.size(); i++) {
             Node<String, String> node = nodes.get(i);
-            boolean ok;
+            if (node == alreadyWritten) { successes++; continue; }
             try {
-                ok = node.set(key, value, ttl);
+                if (node.apply(key, record, null)) successes++;
+                else hintedHandoffService.recordSet(node.id(), key, record, null);
             } catch (RuntimeException e) {
-                LOG.debugf(e, "Failed to write key %s on node %s", key, node.id());
-                hintedHandoffService.recordSet(node.id(), key, value, ttl);
-                if (i == 0) {
-                    leaderFailure = e;
-                }
-                continue;
-            }
-
-            if (ok) {
-                successes++;
-            } else if (i > 0) {
-                hintedHandoffService.recordSet(node.id(), key, value, ttl);
+                hintedHandoffService.recordSet(node.id(), key, record, null);
+                if (i == 0) leaderFailure = e;
             }
         }
-
-        if (successes >= quorum) {
-            return true;
-        }
-        if (leaderFailure != null) {
-            throw leaderFailure;
-        }
+        if (successes >= majority(nodes.size())) return true;
+        if (leaderFailure != null) throw leaderFailure;
         return false;
+    }
+
+    private List<ReplicaRead> readAll(String key, List<Node<String, String>> nodes) {
+        List<ReplicaRead> reads = new ArrayList<>(nodes.size());
+        for (Node<String, String> node : nodes) reads.add(readReplica(key, node));
+        return reads;
+    }
+
+    private static long newestRevision(List<ReplicaRead> reads) {
+        long revision = 0;
+        for (ReplicaRead read : reads) {
+            ReplicaRecord record = ReplicaRecord.decode(read.value());
+            if (record != null) revision = Math.max(revision, record.revision());
+        }
+        return revision;
+    }
+
+    private static String newestRecord(List<ReplicaRead> reads) {
+        ReplicaRecord winner = null;
+        String encoded = null;
+        for (ReplicaRead read : reads) {
+            ReplicaRecord record = ReplicaRecord.decode(read.value());
+            if (record != null && (winner == null || record.compareVersion(winner) > 0)) {
+                winner = record;
+                encoded = read.value();
+            }
+        }
+        return encoded;
     }
 
     public String get(String key)
     {
         List<Node<String, String>> nodes = replicas(key);
+        List<ReplicaRead> reads = readAll(key, nodes);
+        String latest = newestRecord(reads);
+        if (latest != null) {
+            long reachable = reads.stream().filter(ReplicaRead::reachable).count();
+            if (readRepairSettings.mode() == ReadRepairMode.QUORUM
+                    && readRepairSettings.quorumPolicy() == QuorumPolicy.STRICT
+                    && reachable < majority(nodes.size())) return null;
+            if (readRepairSettings.enabled()) {
+                scheduleRepair(key, () -> {
+                    increment(readRepairAttempts);
+                    for (ReplicaRead read : reads) {
+                        if (!Objects.equals(read.value(), latest)) setRepairValue(key, latest, null, read.node());
+                    }
+                });
+            }
+            return ReplicaRecord.liveValue(latest);
+        }
         if (!readRepairSettings.enabled()) {
-            return getFirstAvailable(key, nodes);
+            return reads.stream().map(ReplicaRead::value).filter(Objects::nonNull).findFirst().orElse(null);
         }
         if (readRepairSettings.mode() == ReadRepairMode.QUORUM) {
-            return getWithQuorumReadRepair(key, nodes);
+            return getWithQuorumReadRepair(key, nodes, reads);
         }
-        return getWithFastReadRepair(key, nodes);
+        return getWithFastReadRepair(key, nodes, reads);
     }
 
-    private String getFirstAvailable(String key, List<Node<String, String>> nodes)
+    private String getWithFastReadRepair(String key, List<Node<String, String>> nodes, List<ReplicaRead> reads)
     {
-        for (Node<String, String> node : nodes) {
-            ReplicaRead read = readReplica(key, node);
-            if (read.value() != null) {
-                return read.value();
-            }
-        }
-        return null;
-    }
-
-    private String getWithFastReadRepair(String key, List<Node<String, String>> nodes)
-    {
-        for (Node<String, String> node : nodes) {
-            ReplicaRead read = readReplica(key, node);
+        for (ReplicaRead read : reads) {
             if (read.value() != null) {
                 scheduleRepair(key, () -> repairMissingReplicas(key, read.value(), nodes, read.node()));
                 return read.value();
@@ -181,14 +237,11 @@ public final class ClusterClient implements AutoCloseable
         return null;
     }
 
-    private String getWithQuorumReadRepair(String key, List<Node<String, String>> nodes)
+    private String getWithQuorumReadRepair(String key, List<Node<String, String>> nodes, List<ReplicaRead> reads)
     {
-        List<ReplicaRead> reads = new ArrayList<>(nodes.size());
         Map<String, Integer> counts = new HashMap<>();
         int reachableNodes = 0;
-        for (Node<String, String> node : nodes) {
-            ReplicaRead read = readReplica(key, node);
-            reads.add(read);
+        for (ReplicaRead read : reads) {
             if (read.reachable()) {
                 reachableNodes++;
             }
@@ -340,7 +393,10 @@ public final class ClusterClient implements AutoCloseable
     private void setRepairValue(String key, String sourceValue, Duration ttl, Node<String, String> node)
     {
         try {
-            if (node.set(key, sourceValue, ttl)) {
+            boolean applied = ReplicaRecord.decode(sourceValue) != null
+                    ? node.apply(key, sourceValue, null)
+                    : node.compareAndSet(key, null, sourceValue, ttl);
+            if (applied) {
                 increment(readRepairRepairs);
             }
         } catch (RuntimeException e) {
@@ -350,6 +406,7 @@ public final class ClusterClient implements AutoCloseable
 
     private static Duration ttlForRepair(String encodedValue, long now)
     {
+        if (ReplicaRecord.decode(encodedValue) != null) return null;
         StoredValueCodec.StoredValue storedValue = StoredValueCodec.decode(encodedValue);
         if (!storedValue.hasMetadata()) {
             return null;
@@ -364,6 +421,7 @@ public final class ClusterClient implements AutoCloseable
 
     private static boolean encodedValueExpired(String encodedValue, long now)
     {
+        if (ReplicaRecord.decode(encodedValue) != null) return false;
         StoredValueCodec.StoredValue storedValue = StoredValueCodec.decode(encodedValue);
         return storedValue.hasMetadata() && storedValue.expired(now);
     }
@@ -371,62 +429,19 @@ public final class ClusterClient implements AutoCloseable
     public boolean delete(String key)
     {
         List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) {
-            return false;
-        }
-        int quorum = majority(nodes.size());
-        int successes = 0;
-        for (int i = 0; i < nodes.size(); i++) {
-            Node<String, String> node = nodes.get(i);
-            try {
-                if (node.delete(key)) {
-                    successes++;
-                } else if (i > 0) {
-                    hintedHandoffService.recordDelete(node.id(), key);
-                }
-            } catch (RuntimeException e) {
-                LOG.debugf(e, "Failed to delete key %s on node %s", key, node.id());
-                hintedHandoffService.recordDelete(node.id(), key);
-            }
-        }
-        return successes >= quorum;
+        if (nodes.isEmpty()) return false;
+        List<ReplicaRead> reads = readAll(key, nodes);
+        String newest = newestRecord(reads);
+        boolean exists = newest != null ? ReplicaRecord.liveValue(newest) != null
+                : reads.stream().anyMatch(read -> ReplicaRecord.liveValue(read.value()) != null);
+        if (!exists) return false;
+        String tombstone = ReplicaRecord.create(null, null, newestRevision(reads)).encode();
+        return replicate(key, tombstone, nodes, null);
     }
 
     public boolean compareAndSwap(String key, String value, long expectedCas, Duration ttl)
     {
-        List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) {
-            return false;
-        }
-        int quorum = majority(nodes.size());
-        int successes = 0;
-        RuntimeException leaderFailure = null;
-
-        for (int i = 0; i < nodes.size(); i++) {
-            Node<String, String> node = nodes.get(i);
-            boolean ok;
-            try {
-                ok = node.compareAndSwap(key, value, expectedCas, ttl);
-            } catch (RuntimeException e) {
-                LOG.debugf(e, "Failed to CAS key %s on node %s", key, node.id());
-                hintedHandoffService.recordCas(node.id(), key, value, expectedCas, ttl);
-                if (i == 0) {
-                    leaderFailure = e;
-                }
-                continue;
-            }
-            if (ok) {
-                successes++;
-            }
-        }
-
-        if (successes >= quorum) {
-            return true;
-        }
-        if (leaderFailure != null) {
-            throw leaderFailure;
-        }
-        return false;
+        return conditionalWrite(key, value, ttl, expectedCas, false);
     }
 
     public void clear()

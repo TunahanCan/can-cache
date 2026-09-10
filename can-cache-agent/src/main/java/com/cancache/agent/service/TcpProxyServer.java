@@ -277,7 +277,11 @@ public class TcpProxyServer {
             this.downstream = downstream;
             this.clientAddress = remoteAddress(downstream);
             downstream.pause();
-            downstream.closeHandler(ignored -> close());
+            downstream.closeHandler(ignored -> {
+                if (upstream == null) {
+                    close();
+                }
+            });
             downstream.exceptionHandler(error -> {
                 recordIoError("downstream", error);
                 close();
@@ -387,9 +391,10 @@ public class TcpProxyServer {
             downstream.setWriteQueueMaxSize(queueSize);
             upstreamSocket.setWriteQueueMaxSize(queueSize);
 
-            // A clean upstream EOF is valid protocol behavior for commands such as
-            // memcached "quit". Resets surface through the exception/write paths.
-            upstreamSocket.closeHandler(ignored -> close());
+            // The close handler can run while a paused source still has buffered
+            // data. Its end handler runs after those buffers have been forwarded.
+            downstream.endHandler(ignored -> finishForwarding(upstreamSocket));
+            upstreamSocket.endHandler(ignored -> finishForwarding(downstream));
             upstreamSocket.exceptionHandler(error -> {
                 recordIoError("upstream", error);
                 recordPassiveFailure(node, errorMessage(error));
@@ -398,6 +403,14 @@ public class TcpProxyServer {
 
             downstream.handler(buffer -> forward(buffer, upstreamSocket, downstream, true, node));
             upstreamSocket.handler(buffer -> forward(buffer, downstream, upstreamSocket, false, node));
+        }
+
+        private void finishForwarding(NetSocket target) {
+            if (!closed.get()) {
+                target.pause();
+                // end() flushes queued writes before closing the target socket.
+                target.end().onComplete(ignored -> close());
+            }
         }
 
         private void forward(Buffer buffer, NetSocket target, NetSocket source, boolean inbound, NodeStats node) {

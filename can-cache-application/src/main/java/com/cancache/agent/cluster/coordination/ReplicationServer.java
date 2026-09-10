@@ -1,6 +1,7 @@
 package com.cancache.agent.cluster.coordination;
 
 import com.cancache.agent.cluster.ClusterState;
+import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.config.AppProperties;
 import com.cancache.agent.constants.NodeProtocol;
 import com.cancache.agent.core.CacheEngine;
@@ -106,6 +107,11 @@ public class ReplicationServer implements AutoCloseable
         socket.handler(connection::handleData);
     }
 
+    int actualPort()
+    {
+        return netServer == null ? -1 : netServer.actualPort();
+    }
+
     @PreDestroy
     @Override
     public void close()
@@ -208,7 +214,9 @@ public class ReplicationServer implements AutoCloseable
         private CommandDecoder decoderFor(byte command)
         {
             return switch (command) {
-                case NodeProtocol.CMD_SET -> new SetCommandDecoder();
+                case NodeProtocol.CMD_SET -> new SetCommandDecoder(false);
+                case NodeProtocol.CMD_APPLY -> new SetCommandDecoder(true);
+                case NodeProtocol.CMD_COMPARE_VALUE -> new CompareValueCommandDecoder();
                 case NodeProtocol.CMD_GET -> new GetCommandDecoder();
                 case NodeProtocol.CMD_DELETE -> new DeleteCommandDecoder();
                 case NodeProtocol.CMD_CLEAR -> new ClearCommandDecoder();
@@ -264,12 +272,18 @@ public class ReplicationServer implements AutoCloseable
         {
             private enum Stage { HEADER, KEY, VALUE }
 
+            private final boolean versionChecked;
             private Stage stage = Stage.HEADER;
             private int keyLength;
             private int valueLength;
             private long expireAt;
             private byte[] keyBytes;
             private byte[] valueBytes;
+
+            private SetCommandDecoder(boolean versionChecked)
+            {
+                this.versionChecked = versionChecked;
+            }
 
             @Override
             public CommandAction tryDecode(ByteBufferReader reader) throws IOException
@@ -299,7 +313,69 @@ public class ReplicationServer implements AutoCloseable
                                 return null;
                             }
                             valueBytes = reader.readBytes(valueLength);
-                            return () -> handleSet(keyBytes, valueBytes, expireAt);
+                            return versionChecked
+                                    ? () -> handleConditionalSet(keyBytes, valueBytes, expireAt, null, true)
+                                    : () -> handleSet(keyBytes, valueBytes, expireAt);
+                        }
+                    }
+                }
+            }
+        }
+
+        private final class CompareValueCommandDecoder extends BaseCommandDecoder
+        {
+            private enum Stage { HEADER, KEY, EXPECTED, VALUE }
+
+            private Stage stage = Stage.HEADER;
+            private int keyLength;
+            private int valueLength;
+            private int expectedLength;
+            private long expireAt;
+            private byte[] keyBytes;
+            private byte[] expectedBytes;
+
+            @Override
+            public CommandAction tryDecode(ByteBufferReader reader) throws IOException
+            {
+                while (true) {
+                    switch (stage) {
+                        case HEADER -> {
+                            if (!reader.has(4 + 4 + 4 + 8)) {
+                                return null;
+                            }
+                            keyLength = reader.readInt();
+                            valueLength = reader.readInt();
+                            expectedLength = reader.readInt();
+                            expireAt = reader.readLong();
+                            ensureLength(keyLength);
+                            ensureLength(valueLength);
+                            if (expectedLength < -1) {
+                                throw new IOException("invalid expected value length in replication command");
+                            }
+                            stage = Stage.KEY;
+                        }
+                        case KEY -> {
+                            if (!reader.has(keyLength)) {
+                                return null;
+                            }
+                            keyBytes = reader.readBytes(keyLength);
+                            stage = Stage.EXPECTED;
+                        }
+                        case EXPECTED -> {
+                            if (expectedLength >= 0) {
+                                if (!reader.has(expectedLength)) {
+                                    return null;
+                                }
+                                expectedBytes = reader.readBytes(expectedLength);
+                            }
+                            stage = Stage.VALUE;
+                        }
+                        case VALUE -> {
+                            if (!reader.has(valueLength)) {
+                                return null;
+                            }
+                            byte[] valueBytes = reader.readBytes(valueLength);
+                            return () -> handleConditionalSet(keyBytes, valueBytes, expireAt, expectedBytes, false);
                         }
                     }
                 }
@@ -505,6 +581,24 @@ public class ReplicationServer implements AutoCloseable
                 stored = engine.set(key, value, Duration.ofMillis(ttlMillis));
             }
 
+            return Buffer.buffer(1).appendByte(stored ? NodeProtocol.RESP_TRUE : NodeProtocol.RESP_FALSE);
+        }
+
+        private Buffer handleConditionalSet(byte[] keyBytes, byte[] valueBytes, long expireAt,
+                                            byte[] expectedBytes, boolean versionChecked)
+        {
+            String key = new String(keyBytes, StandardCharsets.UTF_8);
+            String value = new String(valueBytes, StandardCharsets.UTF_8);
+            String expected = expectedBytes == null ? null : new String(expectedBytes, StandardCharsets.UTF_8);
+            long now = System.currentTimeMillis();
+            // An expired request must not delete a newer value or bypass its predicate.
+            if (expireAt > 0L && expireAt <= now) {
+                return Buffer.buffer(1).appendByte(NodeProtocol.RESP_FALSE);
+            }
+            Duration ttl = expireAt <= 0L ? null : Duration.ofMillis(expireAt - now);
+            boolean stored = engine.setIf(key, value, ttl, current -> versionChecked
+                    ? ReplicaRecord.mayApply(current, value)
+                    : Objects.equals(current, expected));
             return Buffer.buffer(1).appendByte(stored ? NodeProtocol.RESP_TRUE : NodeProtocol.RESP_FALSE);
         }
 
