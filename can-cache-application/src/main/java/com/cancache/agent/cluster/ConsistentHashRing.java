@@ -35,7 +35,7 @@ public final class ConsistentHashRing<N>
     }
     public synchronized List<N> getReplicas(byte[] key, int rf)
     {
-        var out = new ArrayList<N>(Math.max(0, Math.min(rf, ring.size())));
+        var out = new ArrayList<N>(Math.clamp(rf, 0, ring.size()));
         if (rf <= 0 || ring.isEmpty()) return out;
 
         int h = hash.hash(key);
