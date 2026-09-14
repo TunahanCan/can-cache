@@ -3,6 +3,7 @@ package com.cancache.agent.service;
 import com.cancache.agent.config.AgentConfig;
 import com.cancache.agent.model.NodeStats;
 import com.cancache.agent.model.UpstreamState;
+import com.cancache.agent.selection.RoundRobinPolicy;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.net.NetClient;
@@ -296,9 +297,8 @@ class TcpProxySessionReliabilityTest {
                 NodeStats node = registry.register("127.0.0.1", upstreamPort, 60_000);
                 node.state(UpstreamState.UP);
                 fixture.node = node;
-                UpstreamSelector selector = new UpstreamSelector();
-                selector.config = config;
-                selector.init();
+                UpstreamSelector selector = new UpstreamSelector(
+                        config.selection().policy(), List.of(new RoundRobinPolicy()));
 
                 proxy.selector = selector;
                 proxy.start();

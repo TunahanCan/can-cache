@@ -2,6 +2,9 @@
 
 `can-cache`, Memcached text protokolü konuşan, dağıtık ve bellek içi bir cache sistemidir. Bu doküman kodun güncel halini esas alır ve sistemi ayakta tutan kritik algoritmaları görünür kılmaya odaklanır.
 
+Yeni komut, seçim politikası ve panel ekranı eklemek için [genişletme rehberine](docs/EXTENDING.md),
+bu incelemede düzeltilen hatalar için [kod inceleme notlarına](docs/CODE_REVIEW.md) bakın.
+
 > Animasyonlu algoritma haritası: [docs/assets/critical-algorithms.svg](docs/assets/critical-algorithms.svg)
 
 ![can-cache critical algorithms](docs/assets/critical-algorithms.svg)
@@ -13,7 +16,7 @@ Sistem iki çalıştırılabilir parçadan oluşur:
 | Parça | Rol | Önemli sınıflar |
 | --- | --- | --- |
 | `can-cache-application` | Asıl cache node'u; veri tutar, cluster üyeliğini izler, replikasyon yapar. | `CanCachedServer`, `CacheEngine`, `ClusterClient`, `CoordinationService`, `ReplicationServer`, `RemoteNode` |
-| `can-cache-agent` | Stateless edge proxy; client bağlantılarını sağlıklı upstream node'lara taşır. | `AgentServer`, `UpstreamRegistry`, `HealthService`, `SelectionPolicy` |
+| `can-cache-agent` | Stateless edge proxy; client bağlantılarını sağlıklı upstream node'lara taşır. | `TcpProxyServer`, `UpstreamRegistry`, `HealthService`, `SelectionPolicy` |
 
 Temel veri yolu:
 
@@ -33,7 +36,8 @@ Node tek başına da çalışabilir; cluster aktif olduğunda `ClusterClient` he
 
 ### 2.1. Protocol ve ağ katmanı
 
-`CanCachedServer`, Vert.x `NetServer` üzerinde Memcached text protokolünü okur. TCP paketleri parçalı gelebileceği için parser state-machine gibi davranır:
+`CanCachedServer`, Vert.x `NetServer` üzerinde Memcached text protokolünü okur; komut davranışını
+`CacheCommandProcessor` ve immutable `CommandRegistry` üzerinden yürütür. TCP paketleri parçalı gelebileceği için parser state-machine gibi davranır:
 
 1. Komut satırı okunur.
 2. Storage komutları için belirtilen byte sayısı kadar payload beklenir.
@@ -57,8 +61,9 @@ Veri saklama kuralları:
 
 `ClusterClient`, istemci komutunu cluster operasyonuna çevirir:
 
-- `set`, `delete`, `cas`: replica setindeki node'lara uygulanır ve çoğunluk başarı sayılır.
-- `get`: read-repair kapalıysa ilk başarılı replica değeri döner; açıksa FAST veya QUORUM moduna göre onarım tetiklenir.
+- `set`, `delete`, `cas`: sıralanabilir sürüm içeren kayıtlar replica setine uygulanır ve çoğunluk başarı sayılır. Silme işlemi sürümlü bir silme işareti taşır.
+- `add` ve `cas`: koşul anahtarın birincil node'unda atomik olarak denetlenir; kabul edilen kayıt replikalara yayılır.
+- `get`: replikalar okunur; sürümlü kayıtlarda en yeni sürüm kazanır. Silme veya süresi dolmuş kayıt `null` döner. STRICT QUORUM, tam replica setinin çoğunluğundan yanıt gerektirir. Read-repair açıksa eski replikalara kazanan kayıt gönderilir.
 - Ulaşılamayan replica için `HintedHandoffService` kuyruğuna hint yazılır.
 
 ### 2.4. Koordinasyon ve replikasyon katmanı
@@ -68,9 +73,13 @@ Veri saklama kuralları:
 Node'lar arası veri taşıma Memcached text protokolüyle değil, özel binary protokol ile yapılır:
 
 ```text
-SET frame:
-[CMD_SET:1][keyLen:4][valueLen:4][expireAt:8][key bytes][value bytes]
+Version-checked APPLY frame:
+[CMD_APPLY ('P'):1][keyLen:4][valueLen:4][expireAt:8][key bytes][versioned value bytes]
 ```
+
+`V` komutu, birincil node'da beklenen değere göre atomik güncelleme yapar. Eski `S` komutu da
+mevcuttur; güncel replikasyon yolu sürüm denetimli `P` komutunu kullanır. İç protokol için bütün
+cache node'ları aynı build'i çalıştırmalıdır.
 
 `RemoteNode`, uzak node'u `Node<String,String>` arayüzü gibi gösterir. Altında Vert.x `NetClient`, connection pool ve bounded request executor vardır.
 
@@ -114,11 +123,14 @@ Kod: `HintedHandoffService`
 
 Bir replica geçici olarak ulaşılamadığında yazma tamamen kaybolmaz. Koordinatör node, hedef node ID'si altında bir hint kuyruğu tutar:
 
-- `SetHint`: değer ve TTL ile tekrar set eder.
-- `DeleteHint`: delete operasyonunu tekrarlar.
-- `CasHint`: CAS operasyonunu tekrar dener.
+- `SetHint`: kabul edilmiş kaydı `Node.apply` ile yeniden uygular. Güncel yazma yolunda değer ve
+  silme işaretleri sürümlü olduğundan eski hint daha yeni kaydı ezemez; mutlak son kullanma zamanı korunur.
+- `DeleteHint` ve `CasHint`: eski doğrudan operasyon API'leri için bulunur. Güncel `ClusterClient`,
+  koşullu yazma ve silme dahil kabul edilen sürümlü kayıtları `SetHint` olarak kuyruğa alır.
 
-`CoordinationService`, heartbeat ile node'u tekrar gördüğünde `hintedHandoffService.replay(...)` çağırır. Replay başarısız olursa hint kuyruğun başına geri konur; böylece sıradaki periyotta tekrar denenebilir.
+`CoordinationService`, heartbeat ile node'u tekrar gördüğünde `hintedHandoffService.replay(...)` çağırır.
+Replay exception verirse hint kuyruğun başına geri konur; sonraki periyotta tekrar denenebilir.
+Sürüm denetiminin reddettiği eski hint kuyruktan düşürülür.
 
 ### 3.4. Bootstrap replica filtresi
 
@@ -140,12 +152,16 @@ Bu filtre olmazsa bootstrap node gereksiz veri taşır ve ring'in sahiplik model
 
 Kod: `ClusterClient#get`
 
-Read-repair, okuma sırasında replica drift'ini azaltır. İki mod vardır:
+Read-repair, okuma sırasında replica drift'ini azaltır. Sürümlü kayıtlarda iki mod da erişilebilir
+replikaların sürümlerini karşılaştırır; silme işareti de bu karşılaştırmaya katılır:
 
 | Mod | Davranış | Kullanım |
 | --- | --- | --- |
-| `FAST` | İlk bulunan değeri döner, eksik replica onarımını arkaya atar. | Düşük gecikme öncelikli okuma |
-| `QUORUM` | Reachable replica değerlerini sayar, kazanan değeri döner, eksikleri onarır. | Daha güçlü okuma tutarlılığı |
+| `FAST` | Erişilebilir replikalar arasında en yeni kaydı seçer. | Çoğunluk şartı olmadan sürüm karşılaştırması |
+| `QUORUM` | En yeni kaydı seçer; STRICT kullanılıyorsa çoğunluk yanıtı şarttır. | Daha güçlü okuma tutarlılığı |
+
+Onarımın arka planda veya çağrı içinde çalışmasını `app.cluster.read-repair.async` belirler.
+Eski, sürümsüz kayıtlar için uyumluluk yolu FAST'ta ilk bulunan değeri, QUORUM'da değer çoğunluğunu kullanır.
 
 QUORUM modunda quorum policy ayrıca seçilir:
 
@@ -164,8 +180,8 @@ Anti-entropy, okuma beklemeden arka planda replica drift'ini azaltır. Periyodik
 
 1. Local key'in replica seti hesaplanır.
 2. Local node o replica setinde değilse key atlanır.
-3. Remote replica eksikse veya expired değer taşıyorsa local değer gönderilir.
-4. Remote değer farklıysa conflict metriği artar; değer zorla overwrite edilmez.
+3. Sürümlü kayıtta remote sürüm daha eskiyse veya yoksa local kayıt sürüm denetimiyle uygulanır.
+4. Sürümsüz kayıtta eksik/expired replica beklenen değere göre atomik olarak onarılır; farklı canlı değer conflict metriği üretir.
 
 Yeni korumalar:
 
@@ -224,12 +240,12 @@ sequenceDiagram
 
     C->>CC: get user:42
     CC->>A: get
-    A-->>CC: value v1
-    CC-->>C: v1
+    A-->>CC: value v2
+    CC->>B: get
+    B-->>CC: value v1
+    CC-->>C: v2 (en yeni sürüm)
     CC->>Q: schedule repair(user:42)
-    Q->>B: get user:42
-    B-->>Q: MISS
-    Q->>B: set user:42 = v1
+    Q->>B: apply user:42 = v2 (sürüm denetimli)
 ```
 
 ### 4.3. Bootstrap akışı
@@ -296,14 +312,15 @@ Bu modelin amacı, arka plan bakım işlerinin client trafiğini boğmasını en
 | Quorum sağlanamaz | Operasyon başarısız döner veya leader exception'ı yukarı taşınır. |
 | Node heartbeat kesilir | Failure timeout sonrası ring'den çıkarılır. |
 | Node geri gelir | Join handshake yapılır, ring'e eklenir, bootstrap ve hint replay tetiklenir. |
-| Replica drift oluşur | Read-repair veya anti-entropy eksik/expired replica'yı onarır. |
+| Replica drift oluşur | Read-repair veya anti-entropy eski/eksik sürümü onarır; daha yeni kayıt korunur. |
 | Remote pool doyar | Request timeout veya bounded executor rejection ile backpressure uygulanır. |
 
 ## 8. Sınırlar ve Bilinçli Tercihler
 
 - Veri bellek içidir; process restart sonrası kalıcılık hedeflenmez.
 - Multicast discovery küçük/local cluster için uygundur; cloud ortamlarında gossip veya registry tabanlı discovery gerekebilir.
-- Conflict durumunda read-repair ve anti-entropy otomatik overwrite yapmaz; conflict metriği üretir.
+- Sürümlü kayıtlarda revision ve writer sırası çatışmayı çözer; onarım daha yeni kaydı ezmez. Sürümsüz kayıtların farklı canlı değerleri conflict metriği üretir.
+- Silme ve son kullanma işaretleri kapasitesi sınırlı bellekte kalır; eviction, clear veya yeniden başlatma bu korumayı kaldırır.
 - Agent stateless proxy olarak tasarlanmıştır; tek başına veri tutarlılığı kararı vermez.
 
 ## 9. Kod Okuma Rotası

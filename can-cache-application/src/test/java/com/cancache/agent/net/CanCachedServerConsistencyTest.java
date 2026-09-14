@@ -21,6 +21,28 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CanCachedServerConsistencyTest {
     @Test
+    void emptyValueArithmeticKeepsPipelinedConnectionUsableAndHonorsNoreply() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    assertEquals("STORED", client.line("set empty 0 0 0\r\n\r\n"
+                            + "incr empty 1\r\nincr empty 1 noreply\r\nversion\r\nquit\r\n"));
+                    assertEquals("CLIENT_ERROR cannot increment or decrement non-numeric value", client.input.readLine());
+                    assertTrue(client.input.readLine().startsWith("VERSION "));
+                    assertNull(client.input.readLine());
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
     void separateEntryServersRejectTokensFromBeforeAnotherServersWrite() throws Exception {
         Vertx vertx = Vertx.vertx();
         try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {

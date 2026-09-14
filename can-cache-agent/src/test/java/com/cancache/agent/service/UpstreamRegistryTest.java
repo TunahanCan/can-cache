@@ -74,6 +74,60 @@ class UpstreamRegistryTest {
     }
 
     @Test
+    void expiredLeaseShouldStopRoutingAtItsDeadlineBeforeTheCleanupTimerRuns() {
+        AtomicLong clock = new AtomicLong();
+        UpstreamRegistry registry = new UpstreamRegistry(clock::get);
+        NodeStats node = registry.register("cache-node", 11212, 1_000);
+        node.state(UpstreamState.UP);
+
+        clock.set(999);
+        assertEquals(List.of(node), registry.ready());
+        assertEquals(1, registry.upCount());
+
+        clock.set(1_000);
+        assertTrue(registry.ready().isEmpty());
+        assertEquals(0, registry.upCount());
+        assertTrue(registry.managed().isEmpty());
+        assertFalse(registry.isManaged(node));
+        assertFalse(registry.isManagedAddress(node.address()));
+        assertFalse(registry.transitionIfManaged(node, UpstreamState.UP, UpstreamState.DOWN));
+    }
+
+    @Test
+    void expiredLeaseShouldNotDisableAHealthyDnsDiscoveredNode() {
+        AtomicLong clock = new AtomicLong();
+        UpstreamRegistry registry = new UpstreamRegistry(clock::get);
+        registry.replace(List.of("cache-node"), 11212);
+        NodeStats node = registry.register("cache-node", 11212, 1_000);
+        node.state(UpstreamState.UP);
+
+        clock.set(1_000);
+
+        assertEquals(List.of(node), registry.ready());
+        assertTrue(registry.isManaged(node));
+        assertEquals(1, registry.upCount());
+    }
+
+    @Test
+    void expiredLeasesShouldFreeCapacityBeforeTheCleanupTimerRuns() {
+        AtomicLong clock = new AtomicLong();
+        UpstreamRegistry registry = new UpstreamRegistry(clock::get);
+        NodeStats expired = registry.register("cache-old", 11212, 1_000, 1);
+        expired.state(UpstreamState.UP);
+        expired.incActiveConn();
+
+        clock.set(1_000);
+        NodeStats replacement = registry.register("cache-new", 11212, 1_000, 1);
+
+        assertEquals(2, registry.total(), "The active orphan retains its existing connection counters");
+        assertFalse(registry.isManaged(expired));
+        assertTrue(registry.isManaged(replacement));
+        assertEquals(UpstreamState.DOWN, expired.state());
+        assertThrows(UpstreamRegistry.RegistrationCapacityExceededException.class,
+                () -> registry.register("cache-third", 11212, 1_000, 1));
+    }
+
+    @Test
     void expiredRegistrationShouldClearAdvertisedMetadataWhilePreservingDnsDiscovery() {
         AtomicLong clock = new AtomicLong(1_700_000_000_000L);
         UpstreamRegistry registry = new UpstreamRegistry(clock::get);

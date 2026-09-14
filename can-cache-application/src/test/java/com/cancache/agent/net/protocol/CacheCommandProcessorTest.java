@@ -1,0 +1,223 @@
+package com.cancache.agent.net.protocol;
+
+import com.cancache.agent.cluster.ClusterClient;
+import com.cancache.agent.cluster.ConsistentHashRing;
+import com.cancache.agent.cluster.HintedHandoffService;
+import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.ReplicaRecord;
+import com.cancache.agent.codec.StringCodec;
+import com.cancache.agent.core.StoredValueCodec;
+import io.vertx.core.buffer.Buffer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class CacheCommandProcessorTest
+{
+    private final ControllableNode node = new ControllableNode();
+    private final ClusterClient cluster = createCluster(node);
+    private final CacheCommandProcessor processor = new CacheCommandProcessor(cluster, 16, 3);
+
+    @AfterEach
+    void closeCluster()
+    {
+        cluster.close();
+    }
+
+    @Test
+    void emptyNumericValueReturnsClientErrorAndAllowsFollowingCommand()
+    {
+        assertEquals("STORED\r\n", store("set empty 0 0 0", ""));
+        assertEquals("CLIENT_ERROR cannot increment or decrement non-numeric value\r\n", command("incr empty 1"));
+        assertEquals("CLIENT_ERROR cannot increment or decrement non-numeric value\r\n", command("decr empty 1"));
+        assertEquals("VALUE empty 0 0\r\n\r\nEND\r\n", command("get empty"));
+    }
+
+    @Test
+    void arithmeticNoreplySuppressesValueErrors()
+    {
+        store("set text 0 0 3", "abc");
+        var action = assertInstanceOf(ImmediateCommand.class, processor.parseCommand("incr text 1 noreply"));
+        var result = action.executor().get();
+        assertTrue(result.keepAlive());
+        assertNull(result.response());
+    }
+
+    @Test
+    void replaceDoesNotRecreateAnEntryDeletedAfterItsInitialRead()
+    {
+        store("set key 0 0 3", "old");
+        int writesBeforeReplace = node.unconditionalWrites;
+        node.deleteAfterNextRead = true;
+
+        assertEquals("NOT_STORED\r\n", store("replace key 0 0 3", "new"));
+        assertEquals("END\r\n", command("get key"));
+        assertEquals(writesBeforeReplace, node.unconditionalWrites);
+    }
+
+    @Test
+    void replaceRetriesAgainstTheLatestCasAfterAConcurrentWrite()
+    {
+        store("set key 0 0 3", "old");
+        node.conflictOnNextSwap = true;
+
+        assertEquals("STORED\r\n", store("replace key 9 0 3", "new"));
+        assertEquals(2, node.swapAttempts);
+        assertEquals("VALUE key 9 3\r\nnew\r\nEND\r\n", command("get key"));
+    }
+
+    @Test
+    void storageStrategiesPreserveConditionalAndConcatenationSemantics()
+    {
+        assertEquals("NOT_STORED\r\n", store("replace absent 0 0 1", "x"));
+        assertEquals("STORED\r\n", store("AdD key 7 0 1", "b"));
+        assertEquals("NOT_STORED\r\n", store("add key 0 0 1", "x"));
+        assertEquals("STORED\r\n", store("append key 99 1 1", "c"));
+        assertEquals("STORED\r\n", store("prepend key 99 1 1", "a"));
+        assertEquals("VALUE key 7 3\r\nabc\r\nEND\r\n", command("GET key"));
+        assertEquals(0, StoredValueCodec.decode(cluster.get("key")).expireAt());
+        String[] header = command("gets key").split("\r\n")[0].split(" ");
+        String token = header[4];
+        assertEquals("STORED\r\n", store("cas key 8 0 1 " + token, "x"));
+        assertEquals("EXISTS\r\n", store("cas key 8 0 1 " + token, "y"));
+    }
+
+    @Test
+    void payloadValidationPreventsAnyCacheMutation()
+    {
+        var action = assertInstanceOf(StorageCommand.class, processor.parseCommand("set key 0 0 3"));
+        assertEquals(5, action.pending().totalLength());
+        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.execute(Buffer.buffer("abcXX"))));
+        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.execute(Buffer.buffer("a"))));
+        assertTrue(node.values.isEmpty());
+    }
+
+    @Test
+    void storageLengthCannotOverflowItsCrlfFraming()
+    {
+        var largeProcessor = new CacheCommandProcessor(cluster, Integer.MAX_VALUE, 3);
+        var action = assertInstanceOf(ImmediateCommand.class,
+                largeProcessor.parseCommand("set key 0 0 2147483646"));
+        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.executor().get()));
+    }
+
+    @Test
+    void administrativeAndUnknownCommandsRemainCompatible()
+    {
+        assertEquals("ERROR\r\n", command("unsupported"));
+        assertTrue(command("version").startsWith("VERSION "));
+        store("set key 0 0 1", "x");
+        assertTrue(command("stats").contains("STAT cmd_set 1\r\n"));
+        assertEquals("OK\r\n", command("flush_all"));
+        assertEquals("END\r\n", command("get key"));
+        var quit = assertInstanceOf(ImmediateCommand.class, processor.parseCommand("quit"));
+        assertFalse(quit.executor().get().keepAlive());
+    }
+
+    private String store(String line, String payload)
+    {
+        var action = assertInstanceOf(StorageCommand.class, processor.parseCommand(line));
+        return response(action.execute(Buffer.buffer(payload + "\r\n")));
+    }
+
+    private String command(String line)
+    {
+        var action = assertInstanceOf(ImmediateCommand.class, processor.parseCommand(line));
+        return response(action.executor().get());
+    }
+
+    private String response(CommandResult result)
+    {
+        assertTrue(result.keepAlive());
+        return result.response() == null ? null : result.response().toString(StandardCharsets.US_ASCII);
+    }
+
+    private static ClusterClient createCluster(Node<String, String> node)
+    {
+        var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 1);
+        ring.addNode(node, node.id().getBytes(StandardCharsets.UTF_8));
+        return new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null), null,
+                new ClusterClient.ReadRepairSettings(false, null, false));
+    }
+
+    /** Controlled interleavings exercise races through the real cluster without timing-dependent threads. */
+    private static final class ControllableNode implements Node<String, String>
+    {
+        private final Map<String, String> values = new HashMap<>();
+        private boolean deleteAfterNextRead;
+        private boolean conflictOnNextSwap;
+        private int unconditionalWrites;
+        private int swapAttempts;
+
+        @Override
+        public String id()
+        {
+            return "protocol-test-node";
+        }
+
+        @Override
+        public String get(String key)
+        {
+            String snapshot = values.get(key);
+            if (deleteAfterNextRead) {
+                deleteAfterNextRead = false;
+                values.remove(key);
+            }
+            return snapshot;
+        }
+
+        @Override
+        public boolean set(String key, String value, Duration ttl)
+        {
+            unconditionalWrites++;
+            values.put(key, value);
+            return true;
+        }
+
+        @Override
+        public boolean delete(String key)
+        {
+            return values.remove(key) != null;
+        }
+
+        @Override
+        public boolean compareAndSet(String key, String expected, String value, Duration ttl)
+        {
+            swapAttempts++;
+            String current = values.get(key);
+            if (conflictOnNextSwap && current != null) {
+                conflictOnNextSwap = false;
+                var stored = StoredValueCodec.decode(ReplicaRecord.liveValue(current));
+                String conflictingValue = StoredValueCodec.encode(new StoredValueCodec.StoredValue(
+                        stored.value(), stored.flags(), stored.cas() + 1, stored.expireAt()));
+                values.put(key, ReplicaRecord.create(conflictingValue, null, ReplicaRecord.decode(current).revision()).encode());
+                return false;
+            }
+            if (!Objects.equals(current, expected)) {
+                return false;
+            }
+            values.put(key, value);
+            return true;
+        }
+
+        @Override
+        public boolean compareAndSwap(String key, String value, long expectedCas, Duration ttl)
+        {
+            throw new UnsupportedOperationException("Cluster admission uses exact-record compareAndSet");
+        }
+
+        @Override
+        public void clear()
+        {
+            values.clear();
+        }
+    }
+}

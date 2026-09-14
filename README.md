@@ -143,6 +143,8 @@ existing packaged builds. If another process owns a required port, startup fails
 ### Documentation index
 
 - Detailed architecture: `ARCHITECTURE.md`
+- Extension points and patterns: [docs/EXTENDING.md](docs/EXTENDING.md)
+- Resolved review findings: [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)
 - Usage and operations guide: `help.md`
 - Agent-specific guide: `can-cache-agent/README.md`
 - Performance test guide: `can-cache-performance-tests/README.md`
@@ -279,6 +281,8 @@ başlatma, yeni süreç açılmadan hata verir.
 ### Doküman dizini
 
 - Detaylı mimari: `ARCHITECTURE.md`
+- Genişletme noktaları ve tasarım desenleri: [docs/EXTENDING.md](docs/EXTENDING.md)
+- Düzeltilen inceleme bulguları: [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)
 - Kullanım ve operasyon rehberi: `help.md`
 - Agent rehberi: `can-cache-agent/README.md`
 - Performans test rehberi: `can-cache-performance-tests/README.md`

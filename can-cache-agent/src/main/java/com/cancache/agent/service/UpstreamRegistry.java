@@ -62,6 +62,12 @@ public class UpstreamRegistry {
         String key = address.toString();
         if (!registeredUntilEpochMillis.containsKey(key)
                 && registeredUntilEpochMillis.size() >= Math.max(1, maxRegisteredNodes)) {
+            // Expired leases must not reject a new node while the periodic
+            // cleanup timer is still waiting to run.
+            cleanupExpiredRegistrations();
+        }
+        if (!registeredUntilEpochMillis.containsKey(key)
+                && registeredUntilEpochMillis.size() >= Math.max(1, maxRegisteredNodes)) {
             throw new RegistrationCapacityExceededException();
         }
         NodeStats node = nodes.computeIfAbsent(key, ignored -> new NodeStats(address));
@@ -135,7 +141,9 @@ public class UpstreamRegistry {
     }
 
     private boolean isSourced(String address) {
-        return discoveredAddresses.contains(address) || registeredUntilEpochMillis.containsKey(address);
+        Long registeredUntil = registeredUntilEpochMillis.get(address);
+        return discoveredAddresses.contains(address)
+                || (registeredUntil != null && registeredUntil > currentTimeMillis.getAsLong());
     }
 
     public List<NodeStats> all() {
