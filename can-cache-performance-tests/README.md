@@ -1,180 +1,123 @@
-# can-cache-performance-tests
+# Performance tests
 
-This document is bilingual (English + Türkçe).
-
----
-
-## English
-
-`can-cache-performance-tests` contains the JMeter plans and the custom Java sampler used for non-functional testing of `can-cache`.
-
-The Docker flow also runs JMeter. It starts one `can-cache-agent`, a configurable
-number of `can-cache-application` containers, waits until every application is
-registered as healthy behind the agent, validates cross-connection data transfer,
-and then executes the selected `.jmx` profile from a JMeter container.
-
-### Directory layout
-
-- `jmeter/`: JMeter plans (`can-cache-small.jmx`, `medium`, `large`, `xl`).
-- `nfr/`: profile-specific NFR targets.
-- `src/main/java/.../CancachedRoundTripSampler.java`: custom sampler implementation.
-- `run-local.sh`: run tests with local JMeter.
-- `docker-compose.performance.yml`: reference performance topology; `run-docker.sh` generates the active topology from `APP_COUNT`.
-- `run-docker.sh`: run the full Docker/JMeter performance flow.
-- `results/`: output folder for `.jtl` files.
-
-### Build sampler locally
+Baştan yazılan Java 25 yük üreticisi, `local-setup.sh` ile açılan agent üzerinden
+paralel SET/GET gönderir. JMeter kurulumu, `.jmx` planları ve sampler JAR kopyalama
+adımları kaldırıldı. Çalışma zamanı bağımlılığı yalnızca Java 25'tir.
 
 ```bash
-./gradlew :can-cache-performance-tests:build
+./local-setup.sh start
+./can-cache-performance-tests/run-local.sh small
+./can-cache-performance-tests/run-local.sh heavy
 ```
 
-The sampler is compiled with Java 21 bytecode and the Docker flow uses the
-Java 21 based `anasoid/jmeter:5.6.3-plugins-21-jre` image by default. The full
-cache applications still use the repository's Java 25 Docker build.
+`heavy`, **300 ölçüm saniyesinde en az 5.000.000.000 byte başarılı SET verisi**
+hedefler. Anahtar hazırlığı ve 5 saniye ısınma bu süreye eklenir. Okuma ve
+replikasyon ayrıca trafik oluşturur; bu 5 GB kalıcı cache kapasitesi değildir.
+Varsayılan anahtar havuzu 16 MiB'tır; aynı anahtarlar tekrar yazılır.
+Donanım/cluster hızı hedefi karşılamıyorsa test başarısız olur.
 
-### Run with Docker + JMeter
+| Profil | İstemci | Değer | Anahtar / istemci | Okuma | Isınma | Ölçüm | SET hedefi |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| small | 4 | 1 KiB | 16 | %50 | 3 sn | 15 sn | Sınırsız hız |
+| medium | 8 | 4 KiB | 16 | %70 | 10 sn | 60 sn | Sınırsız hız |
+| large | 16 | 64 KiB | 8 | %50 | 10 sn | 120 sn | Sınırsız hız |
+| xl | 32 | 256 KiB | 4 | %50 | 15 sn | 300 sn | Sınırsız hız |
+| heavy | 16 | 256 KiB | 4 | %50 | 5 sn | 300 sn | 5 GB |
 
-Docker is the recommended path because it brings the agent, cache applications,
-build images, a JMeter image, and the custom Java sampler on JMeter's classpath:
+```bash
+# Kısa hedefli koşu: 10 saniyede 50 MB SET
+./can-cache-performance-tests/run-local.sh heavy --duration 10 --warmup 1 --target-gb 0.05
+
+# Hedefi kaldırıp maksimum throughput; isteğe bağlı kabul eşikleri
+./can-cache-performance-tests/run-local.sh medium --duration 30 --target-gb 0 \
+  --max-p95-ms 50 --max-p99-ms 100 --min-ops 1000
+
+# Her istekte yeni bağlantı; %80 okuma
+./can-cache-performance-tests/run-local.sh small --read-percent 80 --reconnect-every 1
+
+# Derleme ve gerçek TCP taklidiyle istemci/ölçüm testleri
+./gradlew :can-cache-performance-tests:build
+./can-cache-performance-tests/run-local.sh --help
+```
+
+Scriptler herhangi bir çalışma dizininden çağrılabilir. `JAVA_BIN`/`JAVA_HOME`
+veya PATH, SDKMAN, Gradle JDK dizinlerinden Java 25 seçilir. Yerel script hedef
+servisi başlatmaz veya kapatmaz.
+
+## Ölçüm modeli
+
+- Her istemcinin benzersiz, sınırlı bir anahtar havuzu vardır. Ön hazırlıkta
+  tamamı yazılır ve yeni agent bağlantısından byte byte doğrulanır. Hazırlık ve
+  ısınma ölçüm sonuçlarına katılmaz.
+- Kalıcı bağlantılar varsayılan her 100 istekte yenilenir. Agent bağlantı
+  bazında upstream seçtiği için bu seçim politikasını çalıştırır. `0` sürekli
+  bağlantı, `1` her istekte yeni bağlantıdır. Agent GET'leri doğrudan her node'u
+  okumayı garanti etmez; doğrudan node doğrulamaları integration testtedir.
+- GET; anahtar, flags, byte uzunluğu, değer ve `END` satırını tam doğrular.
+  Payload CRLF ve her SET için sürüm işareti içerir. Eski/bozuk değer, miss,
+  timeout ve protokol hatası başarısız istektir.
+- Başarısız istek tekrar denenmez. Hata kaydedilir; sonraki istek yeni bağlantı
+  açar. İlk 10 hata JSON'a yazılır. Hazırlık/ısınma hataları koşuyu başarısız
+  yapar; ölçümde varsayılan hata toleransı sıfırdır.
+- Hedef varsa SET'ler ortak takvimle ölçüm süresinin ilk %98'ine dağıtılır;
+  kalan %2 son yanıtlar içindir. Her SET tam payload büyüklüğündedir; hedef
+  yukarı yuvarlanır, en fazla bir payload eksi bir byte fazla yazılır.
+  Yalnızca ölçüm penceresi kapanmadan `STORED` alınan byte'lar hedefe sayılır.
+- Süre bitince yeni istek başlamaz. Devam eden istek socket timeout'a kadar
+  sürebilir. Okuma ve yazmanın tamamına uygulanan istek timeout
+  bağlantıyı kapatarak bloklanan yazmayı da keser. `drainSeconds` ve `lateCompletions` bunu gösterir; geç yanıtlar
+  hedefi tutturmuş gibi gösterilmez.
+- Throughput başarılı isteklerin ölçüm + drain süresine bölümüdür. Gecikme tüm
+  ölçüm isteklerini, hataları, gerektiğinde bağlantı kurmayı ve geç yanıtları
+  içerir; pacing beklemesi hariçtir. p50/p95/p99 sabit bellekli histogram üst
+  sınırlarıdır: 64 μs altında 1 μs, üstünde en fazla %1,563 sapma. Kapalı çevrim
+  yükte her istemci yanıt bekler; coordinated omission düzeltmesi yoktur.
+- Varsayılan TTL 600 saniyedir. Uzun/yalnızca okuma koşularında TTL'yi hazırlık
+  + ısınma + ölçümden uzun seçin. Anahtarlar TTL ile silinir; `flush_all` yoktur.
+
+## Rapor ve eşikler
+
+Terminal saniyelik SET/GET GB, MB/sn, ops/sn, hata, p50/p95/p99 gösterir.
+JSON: `results/<profil>-<UTC tarih>-<pid>.json`; `--result PATH` veya
+`RESULT_FILE` ile değişir. Ayarlar, ısınma, ölçüm, gerçek süre, hata örnekleri ve
+başarısızlık sebepleri kaydedilir. `successfulSetPayloadBytes` tüm başarılı
+ölçüm SET'lerini; `withinWindowSetPayloadBytes` süre içindekileri gösterir.
+Protokol ve replikasyon byte'ları dahil değildir. CPU/heap/replikasyon gecikmesi
+bu istemciyle ölçülmez; eski belgelerdeki uygulanmayan vaatler kaldırıldı.
+
+- `0`: En az bir başarılı ölçüm isteği ve bütün etkin eşikler geçti.
+- `1`: Hazırlık/ısınma/ölçüm, byte hedefi veya gecikme/throughput eşiği başarısız.
+- `2`: Geçersiz çalışma argümanı.
+- Ctrl-C: Bağlantılar kapanır, `interrupted: true` raporu yazılır, süreç başarılı çıkmaz.
+
+`--max-error-rate` 0..1 arası oran; `--max-p95-ms`, `--max-p99-ms`, `--min-ops`
+isteğe bağlıdır (`0` devre dışı). `nfr/` altında açıkça etkinleştirilen örnekler var.
+
+Korunan ortam değişkenleri: `TARGET_HOST`, `TARGET_PORT`, `PAYLOAD_SIZE`,
+`DURATION_SECONDS`, `TTL_SECONDS`, `CONNECT_TIMEOUT_MILLIS`,
+`READ_TIMEOUT_MILLIS`, `RESULT_FILE`. `CONNECTION_MODE=single` sürekli bağlantı,
+`separate` her istekte yeniden bağlantı anlamına gelir. Yeni değişkenler:
+`WORKERS`, `KEYS_PER_WORKER`, `READ_PERCENT`, `WARMUP_SECONDS`, `TARGET_GB`,
+`RECONNECT_EVERY`. CLI ortamı geçersiz kılar. JMeter `-J...` argümanları ve `.jtl`
+biçimi kaldırıldı; `ALLOW_JMETER_ERRORS` yerine `--max-error-rate` kullanın.
+
+## Docker
 
 ```bash
 ./can-cache-performance-tests/run-docker.sh small
-./can-cache-performance-tests/run-docker.sh medium
-./can-cache-performance-tests/run-docker.sh large
-./can-cache-performance-tests/run-docker.sh xl
+APP_COUNT=3 ./can-cache-performance-tests/run-docker.sh heavy
+APP_COUNT=4 DURATION_SECONDS=20 ./can-cache-performance-tests/run-docker.sh medium
 ```
 
-Scale one agent behind multiple cache applications:
+Docker Compose v2 ve Python 3 gerekir; host JDK gerekmez. Benzersiz bir Compose
+projesi bir agent + varsayılan üç cache node açar. Host portları kullanılmaz.
+`APP_COUNT=2|3|4|8` desteklenir. Hazır olma kontrolü tam healthy üyelik ve agent'a
+yazılan değerin her node'dan tam okunmasını bekler. Bu ön kontrol sınırlı süre
+tekrar denenebilir ve ölçüme dahil değildir.
 
-```bash
-APP_COUNT=2 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=4 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=8 ./can-cache-performance-tests/run-docker.sh small
-```
-
-### Run with local JMeter
-
-Use this only when the target stack is already running locally and JMeter is
-installed on the host:
-
-```bash
-./can-cache-performance-tests/run-local.sh small
-./can-cache-performance-tests/run-local.sh medium
-./can-cache-performance-tests/run-local.sh large
-./can-cache-performance-tests/run-local.sh xl
-```
-
-### Typical overrides
-
-Use extra JMeter args after `--`:
-
-```bash
-PAYLOAD_SIZE=512 DURATION_SECONDS=60 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=8 CONNECTION_MODE=separate DURATION_SECONDS=30 ./can-cache-performance-tests/run-docker.sh small
-READ_REPAIR_ENABLED=false ANTI_ENTROPY_INTERVAL_MILLIS=0 ./can-cache-performance-tests/run-docker.sh medium
-REMOTE_NODE_POOL_SIZE=16 REMOTE_NODE_REQUEST_QUEUE_CAPACITY=512 ./can-cache-performance-tests/run-docker.sh medium
-./can-cache-performance-tests/run-local.sh medium -- -JtargetHost=127.0.0.1 -JtargetPort=11211
-```
-
-### Notes
-
-- `run-docker.sh` targets `can-cache-agent:11211` inside the Compose network by default.
-- `APP_COUNT` accepts `2`, `4`, or `8` cache applications behind one agent.
-- Docker runs use `CONNECTION_MODE=single` by default so SET, GET, and DELETE reuse one sampler connection per round trip.
-- Use `CONNECTION_MODE=separate` when you intentionally want to stress TCP churn, agent routing, and cross-connection data transfer.
-- The default Docker JMeter image is `anasoid/jmeter:5.6.3-plugins-21-jre`; override with `JMETER_IMAGE`.
-- JMeter uses a bounded default heap; override with `JMETER_HEAP` or `HEAP`.
-- The scripts fail when a `.jtl` contains failed samples; set `ALLOW_JMETER_ERRORS=1` to only collect results.
-- `run-local.sh` targets `127.0.0.1:11211` by default.
-- `KEEP_STACK=1` leaves the Docker performance stack running after the JMeter run.
-- Compare `.jtl` results with the corresponding `nfr/*.md` acceptance criteria.
-
----
-
-## Türkçe
-
-`can-cache-performance-tests`, `can-cache` için fonksiyonel olmayan testlerde kullanılan JMeter planlarını ve özel Java sampler'ı içerir.
-
-Docker akışı da JMeter çalıştırır. Bir `can-cache-agent` ve yapılandırılabilir
-sayıda `can-cache-application` container'ı ayağa kaldırır, tüm uygulamalar agent
-arkasında healthy görünene kadar bekler, ayrı bağlantılarla data transferini
-doğrular ve seçilen `.jmx` profilini JMeter container'ında çalıştırır.
-
-### Dizin yapısı
-
-- `jmeter/`: JMeter planları (`can-cache-small.jmx`, `medium`, `large`, `xl`).
-- `nfr/`: profile özel NFR hedefleri.
-- `src/main/java/.../CancachedRoundTripSampler.java`: özel sampler implementasyonu.
-- `run-local.sh`: testleri yerel JMeter ile çalıştırır.
-- `docker-compose.performance.yml`: referans performans topolojisi; aktif topoloji `APP_COUNT` ile `run-docker.sh` tarafından üretilir.
-- `run-docker.sh`: tüm Docker/JMeter performans akışını çalıştırır.
-- `results/`: `.jtl` çıktı klasörü.
-
-### Sampler'ı yerelde derleme
-
-```bash
-./gradlew :can-cache-performance-tests:build
-```
-
-Sampler Java 21 bytecode ile derlenir ve Docker akışı varsayılan olarak Java 21
-tabanlı `anasoid/jmeter:5.6.3-plugins-21-jre` imajını kullanır. Cache
-uygulamalarının tam Docker build'i repo'nun Java 25 akışını kullanmaya devam
-eder.
-
-### Docker + JMeter ile çalıştırma
-
-Önerilen yol Docker'dır; agent, cache uygulamaları, build imajları, JMeter imajı
-ve classpath'e eklenmiş özel Java sampler'ı birlikte getirir:
-
-```bash
-./can-cache-performance-tests/run-docker.sh small
-./can-cache-performance-tests/run-docker.sh medium
-./can-cache-performance-tests/run-docker.sh large
-./can-cache-performance-tests/run-docker.sh xl
-```
-
-Tek agent arkasında birden fazla cache uygulamasıyla ölçek testi:
-
-```bash
-APP_COUNT=2 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=4 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=8 ./can-cache-performance-tests/run-docker.sh small
-```
-
-### Yerel JMeter ile çalıştırma
-
-Bunu hedef stack zaten yerelde çalışırken ve host üzerinde JMeter kuruluysa
-kullanın:
-
-```bash
-./can-cache-performance-tests/run-local.sh small
-./can-cache-performance-tests/run-local.sh medium
-./can-cache-performance-tests/run-local.sh large
-./can-cache-performance-tests/run-local.sh xl
-```
-
-### Sık kullanılan override'lar
-
-`--` sonrasında ekstra JMeter argümanları verilebilir:
-
-```bash
-PAYLOAD_SIZE=512 DURATION_SECONDS=60 ./can-cache-performance-tests/run-docker.sh small
-APP_COUNT=8 CONNECTION_MODE=separate DURATION_SECONDS=30 ./can-cache-performance-tests/run-docker.sh small
-READ_REPAIR_ENABLED=false ANTI_ENTROPY_INTERVAL_MILLIS=0 ./can-cache-performance-tests/run-docker.sh medium
-REMOTE_NODE_POOL_SIZE=16 REMOTE_NODE_REQUEST_QUEUE_CAPACITY=512 ./can-cache-performance-tests/run-docker.sh medium
-./can-cache-performance-tests/run-local.sh medium -- -JtargetHost=127.0.0.1 -JtargetPort=11211
-```
-
-### Notlar
-
-- `run-docker.sh` varsayılan olarak Compose ağı içinde `can-cache-agent:11211` hedefine gider.
-- `APP_COUNT`, tek agent arkasında `2`, `4` veya `8` cache uygulaması kabul eder.
-- Docker koşuları varsayılan olarak `CONNECTION_MODE=single` kullanır; SET, GET ve DELETE aynı sampler bağlantısını yeniden kullanır.
-- TCP churn, agent routing ve ayrı bağlantılarla data transferini özellikle zorlamak için `CONNECTION_MODE=separate` kullanın.
-- Varsayılan Docker JMeter imajı `anasoid/jmeter:5.6.3-plugins-21-jre`; `JMETER_IMAGE` ile değiştirilebilir.
-- JMeter sınırlı heap ile başlar; `JMETER_HEAP` veya `HEAP` ile değiştirilebilir.
-- Scriptler `.jtl` içinde başarısız sample görürse hata koduyla çıkar; yalnızca sonuç toplamak için `ALLOW_JMETER_ERRORS=1` verilebilir.
-- `run-local.sh` varsayılan olarak `127.0.0.1:11211` hedefine gider.
-- `KEEP_STACK=1`, JMeter koşusundan sonra Docker performans stack'ini açık bırakır.
-- `.jtl` sonuçlarını ilgili `nfr/*.md` kabul kriterleriyle karşılaştırın.
+`compose.py` aktif Compose JSON'unu üretir; eski statik
+`docker-compose.performance.yml` kaldırıldı. `KEEP_STACK=1` dışında script kendi
+projesini temizler. Hata logları `results/` altında tutulur. Docker için
+`RESULT_FILE` veya `--result` modülün `results/` dizininde `.json` dosyası olmalıdır.
+`TARGET_HOST=can-cache-agent`, `WAIT_TIMEOUT_SECONDS=120`, `REPLICATION_FACTOR=3`
+ve önceki replikasyon ayarları desteklenir.

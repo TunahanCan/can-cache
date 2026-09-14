@@ -1,6 +1,8 @@
 package com.cancache.agent.integration;
 
 import java.io.ByteArrayOutputStream;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
@@ -30,15 +32,8 @@ final class CanCacheClient implements Closeable
     private CanCacheClient(Socket socket) throws IOException
     {
         this.socket = socket;
-        this.input = socket.getInputStream();
-        this.output = socket.getOutputStream();
-    }
-
-    static CanCacheClient connectDefault() throws IOException
-    {
-        String host = Optional.ofNullable(System.getenv("CAN_CACHE_HOST")).orElse("127.0.0.1");
-        int port = Integer.parseInt(Optional.ofNullable(System.getenv("CAN_CACHE_PORT")).orElse("11211"));
-        return connect(host, port, Duration.ofSeconds(5));
+        this.input = new BufferedInputStream(socket.getInputStream(), 64 * 1024);
+        this.output = new BufferedOutputStream(socket.getOutputStream(), 64 * 1024);
     }
 
     static CanCacheClient connect(String host, int port, Duration timeout) throws IOException
@@ -47,9 +42,15 @@ final class CanCacheClient implements Closeable
         Objects.requireNonNull(timeout, "timeout");
         Socket socket = new Socket();
         int timeoutMillis = Math.toIntExact(timeout.toMillis());
-        socket.setSoTimeout(timeoutMillis);
-        socket.connect(new InetSocketAddress(host, port), timeoutMillis);
-        return new CanCacheClient(socket);
+        try {
+            socket.setSoTimeout(timeoutMillis);
+            socket.setTcpNoDelay(true);
+            socket.connect(new InetSocketAddress(host, port), timeoutMillis);
+            return new CanCacheClient(socket);
+        } catch (IOException | RuntimeException error) {
+            socket.close();
+            throw error;
+        }
     }
 
     String set(String key, int flags, long exptimeSeconds, String value) throws IOException
@@ -189,7 +190,7 @@ final class CanCacheClient implements Closeable
                 throw new IOException("Unexpected get response: " + line);
             }
             String[] parts = line.split(" ");
-            if (parts.length < 4) {
+            if (parts.length != 4 && parts.length != 5) {
                 throw new IOException("Malformed value header: " + line);
             }
             String key = parts[1];
@@ -200,7 +201,10 @@ final class CanCacheClient implements Closeable
                 cas = Long.parseUnsignedLong(parts[4]);
             }
             byte[] data = readBytes(bytes);
-            result.put(key, new CacheValue(key, flags, data, cas));
+            if (!Arrays.asList(keys).contains(key)) throw new IOException("Unrequested key: " + key);
+            if (result.put(key, new CacheValue(key, flags, data, cas)) != null) {
+                throw new IOException("Duplicate VALUE for " + key);
+            }
         }
     }
 
@@ -225,7 +229,8 @@ final class CanCacheClient implements Closeable
         if (cas != null) {
             header.append(' ').append(Long.toUnsignedString(cas));
         }
-        sendLine(header.toString());
+        output.write(header.toString().getBytes(StandardCharsets.US_ASCII));
+        output.write(CRLF);
         output.write(value);
         output.write(CRLF);
         output.flush();
@@ -241,10 +246,10 @@ final class CanCacheClient implements Closeable
 
     private byte[] encodePayload(String value)
     {
-        return value == null ? new byte[0] : value.getBytes(StandardCharsets.ISO_8859_1);
+        return value == null ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
     }
 
-    private String readLine() throws IOException
+    String readLine() throws IOException
     {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         while (true) {
@@ -264,12 +269,14 @@ final class CanCacheClient implements Closeable
                 }
                 return buffer.toString(StandardCharsets.US_ASCII);
             }
+            if (buffer.size() >= 8192) throw new IOException("Response line exceeds 8192 bytes");
             buffer.write(b);
         }
     }
 
     private byte[] readBytes(int length) throws IOException
     {
+        if (length < 0 || length > 2 * 1024 * 1024) throw new IOException("Invalid payload length: " + length);
         byte[] data = input.readNBytes(length);
         if (data.length != length) {
             throw new EOFException("Expected " + length + " bytes but received " + data.length);
@@ -280,6 +287,11 @@ final class CanCacheClient implements Closeable
             throw new IOException("Expected CRLF after value payload");
         }
         return data;
+    }
+
+    void writeRaw(byte[] bytes) throws IOException {
+        output.write(bytes);
+        output.flush();
     }
 
     @Override

@@ -32,10 +32,10 @@ can-cache-agent
   Edge proxy. Client tek adrese bağlanır, agent sağlıklı cache node'u seçer.
 
 can-cache-integration-tests
-  Docker tabanlı çok node ve protokol doğrulama testleri.
+  Yerel veya Docker kümelerinde çok node ve protokol doğrulama testleri.
 
 can-cache-performance-tests
-  JMeter tabanlı performans ve NFR senaryoları.
+  Java yük istemcisi, performans eşikleri ve JSON sonuç raporları.
 ```
 
 Kısa akıl modeli:
@@ -93,7 +93,7 @@ Agent key'i parse edip consistent hash route yapmaz. Bu bilinçli bir sadelik te
 
 ### 2.3. Integration test modülü
 
-Bu modül sistemin Docker ortamında çalışmasını doğrular. Tipik olarak şunları kapsar:
+Bu modül sistemin yerel veya Docker ortamında çalışmasını doğrular. Tipik olarak şunları kapsar:
 
 - Protocol uyumluluğu.
 - Agent topology.
@@ -103,12 +103,13 @@ Bu modül sistemin Docker ortamında çalışmasını doğrular. Tipik olarak ş
 
 ### 2.4. Performance test modülü
 
-Bu modül JMeter sampler ve NFR profillerini içerir:
+Bu modül Java yük istemcisini ve ölçüm eşikleriyle kullanılabilen profilleri içerir:
 
 - `small`
 - `medium`
 - `large`
 - `xl`
+- `heavy` (5 dakikada 5 GB başarılı SET değeri)
 
 Amaç sadece "çalışıyor mu?" değil; yüksek yükte latency, throughput ve sistem davranışını gözlemlemektir.
 
@@ -702,7 +703,12 @@ Hazır script:
 
 ### 11.2. Integration testler
 
-`can-cache-integration-tests` Docker ile daha gerçekçi cluster senaryoları kurar.
+`can-cache-integration-tests` mevcut yerel kümeye bağlanabilir veya ayrı bir Docker kümesi kurabilir.
+
+```bash
+./can-cache-integration-tests/run-integration-tests.sh --local
+./can-cache-integration-tests/run-integration-tests.sh --docker
+```
 
 Önemli doğrulama türleri:
 
@@ -714,7 +720,16 @@ Hazır script:
 
 ### 11.3. Performance testler
 
-`can-cache-performance-tests` JMeter sampler ve NFR profilleri içerir.
+`can-cache-performance-tests` Java 25 yük istemcisi ve yapılandırılabilir yük profilleri içerir.
+JMeter kurulumu gerekmez; ısınma ve ölçüm sonuçları ayrılır, çıktı JSON olarak kaydedilir.
+
+```bash
+./can-cache-performance-tests/run-local.sh small
+./can-cache-performance-tests/run-local.sh heavy
+```
+
+`heavy`, 300 saniyede 5 GB başarılı SET değeri yazmayı hedefler. Okuma ve replikasyon trafiği bu miktara eklenir.
+Ayrıntılar: [performans rehberi](can-cache-performance-tests/README.md).
 
 Amaç:
 

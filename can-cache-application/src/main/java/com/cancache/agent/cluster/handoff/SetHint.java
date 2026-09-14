@@ -26,4 +26,5 @@ public record SetHint(String key, String value, Duration ttl) implements Hint
     {
         return "SetHint{" + key + '}';
     }
+
 }

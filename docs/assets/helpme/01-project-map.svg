@@ -33,13 +33,13 @@
 
   <rect class="mod test" x="888" y="180" width="300" height="140"/>
   <text class="txt" x="920" y="218">integration-tests</text>
-  <text class="small" x="920" y="254">• Docker cluster senaryoları</text>
+  <text class="small" x="920" y="254">• Local / Docker senaryoları</text>
   <text class="small" x="920" y="282">• Protocol + metrics doğrulama</text>
 
   <rect class="mod test" x="888" y="360" width="300" height="140"/>
   <text class="txt" x="920" y="398">performance-tests</text>
-  <text class="small" x="920" y="434">• JMeter sampler</text>
-  <text class="small" x="920" y="462">• small / medium / large / xl</text>
+  <text class="small" x="920" y="434">• Java runner + JSON</text>
+  <text class="small" x="920" y="462">• small / medium / large / xl / heavy</text>
 
   <path class="arrow" d="M392 300H490"/>
   <text class="small" x="408" y="286">agent proxy</text>

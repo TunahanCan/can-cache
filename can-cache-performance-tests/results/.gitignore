@@ -1,4 +1,3 @@
-# Ignore generated JMeter result files
-*.jtl
-*.log
-!/.gitignore
+# Machine-readable measurements and generated isolated Docker configurations.
+*
+!.gitignore

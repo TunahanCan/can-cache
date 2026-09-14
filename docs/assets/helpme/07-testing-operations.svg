@@ -12,19 +12,19 @@
 
   <rect class="part warn" x="96" y="190" width="260" height="110"/>
   <text class="txt" x="128" y="224">local-setup.sh</text>
-  <text class="small" x="128" y="252">1 agent + 2 cache node</text>
+  <text class="small" x="128" y="252">1 agent + 3 cache node</text>
   <text class="small" x="128" y="276">start / status / test / stop</text>
 
   <rect class="part" x="500" y="160" width="260" height="110"/>
   <text class="txt" x="532" y="194">integration-tests</text>
-  <text class="small" x="532" y="222">Docker compose cluster</text>
+  <text class="small" x="532" y="222">Local / Docker cluster</text>
   <text class="small" x="532" y="246">protocol, metrics, replication</text>
   <path class="arrow" d="M356 244H500"/>
 
   <rect class="part" x="500" y="340" width="260" height="110"/>
   <text class="txt" x="532" y="374">performance-tests</text>
-  <text class="small" x="532" y="402">JMeter sampler</text>
-  <text class="small" x="532" y="426">small/medium/large/xl</text>
+  <text class="small" x="532" y="402">Java runner + JSON</text>
+  <text class="small" x="532" y="426">small/medium/large/xl/heavy</text>
   <path class="arrow" d="M356 272 C430 326 446 378 500 394"/>
 
   <rect class="part warn" x="900" y="170" width="250" height="100"/>

@@ -1,121 +1,71 @@
 package com.cancache.agent.integration;
 
-import org.junit.jupiter.api.BeforeAll;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
-import java.time.Instant;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
-import static org.junit.jupiter.api.Assertions.assertAll;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
-class AgentTopologyIntegrationTest
-{
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(2);
-    private static final Duration EVENTUAL_TIMEOUT = Duration.ofSeconds(30);
-    private static final Pattern TOTAL_INSTANCES = Pattern.compile("\"totalInstances\"\\s*:\\s*(\\d+)");
-    private static final Pattern HEALTHY_INSTANCES = Pattern.compile("\"healthyInstances\"\\s*:\\s*(\\d+)");
-
-    private static IntegrationEnvironment.CacheEndpoint cacheEndpoint;
-    private static IntegrationEnvironment.AgentEndpoint agentEndpoint;
-
-    @BeforeAll
-    static void waitForAgentTopology() throws Exception
-    {
-        cacheEndpoint = IntegrationEnvironment.requireCacheEndpoint();
-        agentEndpoint = IntegrationEnvironment.requireAgentEndpoint();
-        IntegrationEnvironment.awaitCacheReady(cacheEndpoint);
-        fetchStatusUntil(AgentTopologyIntegrationTest::hasTwoHealthyInstances);
-    }
-
+class AgentTopologyIntegrationTest extends IntegrationTestSupport {
     @Test
-    void agentRegistersTwoHealthyCacheApplications() throws Exception
-    {
-        String status = fetchStatusUntil(AgentTopologyIntegrationTest::hasTwoHealthyInstances);
-
-        assertAll(
-                () -> assertTrue(number(status, TOTAL_INSTANCES) >= 2, status),
-                () -> assertTrue(number(status, HEALTHY_INSTANCES) >= 2, status),
-                () -> assertTrue(status.contains("can-cache-app-1:11212"), status),
-                () -> assertTrue(status.contains("can-cache-app-2:11212"), status)
-        );
-    }
-
-    @Test
-    void agentRoutesIndependentConnectionsAcrossBothApplications() throws Exception
-    {
-        for (int i = 0; i < 8; i++) {
-            try (CanCacheClient client = IntegrationEnvironment.connect(cacheEndpoint)) {
-                assertTrue(client.version().startsWith("VERSION "));
-            }
+    void allConfiguredNodesAreHealthyAndExposeTheirRegistrationMetadata() throws Exception {
+        JsonNode status = IntegrationEnvironment.status();
+        IntegrationEnvironment.assertHealthy(status);
+        Map<String, JsonNode> instances = IntegrationEnvironment.instances(status);
+        for (var node : IntegrationEnvironment.nodes()) {
+            JsonNode actual = instances.get(node.address());
+            assertFalse(actual.path("nodeId").asText().isBlank(), actual.toString());
+            assertEquals(node.cache().port(), actual.path("cachePort").asInt());
+            assertEquals(node.replication().port(), actual.path("replicationPort").asInt());
+            assertTrue(actual.path("httpPort").asInt() > 0, actual.toString());
         }
-
-        String status = fetchStatusUntil(body ->
-                body.contains("\"upstream\":\"can-cache-app-1:11212\"")
-                        && body.contains("\"upstream\":\"can-cache-app-2:11212\""));
-
-        assertAll(
-                () -> assertTrue(status.contains("\"recentConnections\""), status),
-                () -> assertTrue(status.contains("\"upstream\":\"can-cache-app-1:11212\""), status),
-                () -> assertTrue(status.contains("\"upstream\":\"can-cache-app-2:11212\""), status)
-        );
     }
 
-    private static String fetchStatusUntil(StatusPredicate predicate) throws IOException, InterruptedException
-    {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(REQUEST_TIMEOUT)
-                .build();
-        URI uri = agentEndpoint.statusUri();
-        HttpRequest request = HttpRequest.newBuilder(uri)
-                .timeout(REQUEST_TIMEOUT)
-                .GET()
-                .build();
-
-        IOException lastError = null;
-        Instant deadline = Instant.now().plus(EVENTUAL_TIMEOUT);
-        while (Instant.now().isBefore(deadline)) {
-            try {
-                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                String body = response.body();
-                if (response.statusCode() == 200 && body != null && predicate.matches(body)) {
-                    return body;
+    @Test
+    void heldAgentConnectionsReachEveryNodeAndTransferRequestAndResponseBytes() throws Exception {
+        Map<String, JsonNode> before = IntegrationEnvironment.instances(IntegrationEnvironment.status());
+        List<CanCacheClient> held = new ArrayList<>();
+        try {
+            // LEAST_CONN selects per connection. Closing each connection before the next would keep selecting
+            // the same address on equal load, and cannot test load distribution.
+            int count = IntegrationEnvironment.nodes().size() * 4;
+            for (int i = 0; i < count; i++) {
+                CanCacheClient client = agentClient();
+                held.add(client);
+                String key = key("routing-" + i);
+                assertEquals("STORED", client.set(key, i, TTL, "routed-" + i));
+                assertValue(client, key, "routed-" + i);
+            }
+            IntegrationEnvironment.await("traffic at every registered upstream", () -> {
+                JsonNode status = IntegrationEnvironment.status();
+                IntegrationEnvironment.assertHealthy(status);
+                Map<String, JsonNode> after = IntegrationEnvironment.instances(status);
+                for (var node : IntegrationEnvironment.nodes()) {
+                    String address = node.address();
+                    for (String metric : List.of("totalConnections", "bytesIn", "bytesOut")) {
+                        assertTrue(after.get(address).path(metric).asLong() > before.get(address).path(metric).asLong(),
+                                address + " did not increase " + metric + ": " + after.get(address));
+                    }
+                    assertTrue(after.get(address).path("activeConnections").asInt() > 0, address);
                 }
-                lastError = new IOException("Unexpected agent status response status=" + response.statusCode());
+                assertTrue(status.path("recentConnections").isArray(), status.toString());
+            });
+        } finally {
+            Exception failure = null;
+            for (CanCacheClient client : held) {
+                try { client.close(); } catch (Exception error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
             }
-            catch (IOException error) {
-                lastError = error;
-            }
-            Thread.sleep(250);
+            if (failure != null) throw failure;
         }
-
-        throw new IOException("Agent status endpoint did not expose expected topology at " + uri, lastError);
-    }
-
-    private static boolean hasTwoHealthyInstances(String body)
-    {
-        return number(body, TOTAL_INSTANCES) >= 2
-                && number(body, HEALTHY_INSTANCES) >= 2
-                && body.contains("can-cache-app-1:11212")
-                && body.contains("can-cache-app-2:11212");
-    }
-
-    private static int number(String body, Pattern pattern)
-    {
-        Matcher matcher = pattern.matcher(body);
-        return matcher.find() ? Integer.parseInt(matcher.group(1)) : 0;
-    }
-
-    @FunctionalInterface
-    private interface StatusPredicate
-    {
-        boolean matches(String body);
+        IntegrationEnvironment.await("released proxy sessions", () -> {
+            Map<String, JsonNode> after = IntegrationEnvironment.instances(IntegrationEnvironment.status());
+            for (var node : IntegrationEnvironment.nodes()) {
+                assertTrue(after.get(node.address()).path("activeConnections").asInt()
+                        <= before.get(node.address()).path("activeConnections").asInt(), node.address());
+            }
+        });
     }
 }

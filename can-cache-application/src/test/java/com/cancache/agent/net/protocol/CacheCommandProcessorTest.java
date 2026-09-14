@@ -52,6 +52,37 @@ class CacheCommandProcessorTest
     }
 
     @Test
+    void incrementWrapsAtUnsigned64BitsAndPreservesFlagsAndExpiry()
+    {
+        var arithmetic = new CacheCommandProcessor(cluster, 64, 3);
+        assertEquals("STORED\r\n", store(arithmetic, "set counter 7 60 20", "18446744073709551615"));
+        var before = StoredValueCodec.decode(cluster.get("counter"));
+
+        assertEquals("0\r\n", command(arithmetic, "incr counter 1"));
+        var after = StoredValueCodec.decode(cluster.get("counter"));
+        assertEquals(7, after.flags());
+        assertEquals(before.expireAt(), after.expireAt());
+        assertNotEquals(before.cas(), after.cas());
+        assertEquals("18446744073709551615\r\n", command(arithmetic, "incr counter 18446744073709551615"));
+        assertEquals("0\r\n", command(arithmetic, "decr counter 18446744073709551615"));
+        assertEquals("0\r\n", command(arithmetic, "decr counter 1"));
+    }
+
+    @Test
+    void arithmeticRejectsValuesAndDeltasOutsideUnsigned64BitsWithoutMutation()
+    {
+        var arithmetic = new CacheCommandProcessor(cluster, 64, 3);
+        assertEquals("STORED\r\n", store(arithmetic, "set counter 0 0 2", "42"));
+        assertEquals("CLIENT_ERROR invalid numeric delta\r\n", command(arithmetic, "incr counter 18446744073709551616"));
+        assertEquals("VALUE counter 0 2\r\n42\r\nEND\r\n", command(arithmetic, "get counter"));
+        assertEquals("STORED\r\n", store(arithmetic, "set counter 0 0 20", "18446744073709551616"));
+        assertEquals("CLIENT_ERROR cannot increment or decrement non-numeric value\r\n", command(arithmetic, "decr counter 1"));
+        var silent = assertInstanceOf(ImmediateCommand.class, arithmetic.parseCommand("incr counter 1 noreply"));
+        assertNull(silent.executor().get().response());
+        assertEquals("VALUE counter 0 20\r\n18446744073709551616\r\nEND\r\n", command(arithmetic, "get counter"));
+    }
+
+    @Test
     void replaceDoesNotRecreateAnEntryDeletedAfterItsInitialRead()
     {
         store("set key 0 0 3", "old");
@@ -124,13 +155,23 @@ class CacheCommandProcessorTest
 
     private String store(String line, String payload)
     {
-        var action = assertInstanceOf(StorageCommand.class, processor.parseCommand(line));
+        return store(processor, line, payload);
+    }
+
+    private String store(CacheCommandProcessor target, String line, String payload)
+    {
+        var action = assertInstanceOf(StorageCommand.class, target.parseCommand(line));
         return response(action.execute(Buffer.buffer(payload + "\r\n")));
     }
 
     private String command(String line)
     {
-        var action = assertInstanceOf(ImmediateCommand.class, processor.parseCommand(line));
+        return command(processor, line);
+    }
+
+    private String command(CacheCommandProcessor target, String line)
+    {
+        var action = assertInstanceOf(ImmediateCommand.class, target.parseCommand(line));
         return response(action.executor().get());
     }
 

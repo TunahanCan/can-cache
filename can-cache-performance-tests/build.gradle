@@ -1,21 +1,18 @@
 plugins {
-    id 'java'
+    id 'application'
 }
 
-base {
-    archivesName = 'can-cache-performance-test'
-}
-
-java {
-    sourceCompatibility = JavaVersion.VERSION_21
-    targetCompatibility = JavaVersion.VERSION_21
-}
-
-tasks.withType(JavaCompile).configureEach {
-    options.release = 21
-}
+base { archivesName = 'can-cache-performance-test' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+application { mainClass = 'com.cancache.perf.LoadTest' }
 
 dependencies {
-    compileOnly 'org.apache.jmeter:ApacheJMeter_java:5.6.3'
-    compileOnly 'org.slf4j:slf4j-api:1.7.36'
+    testImplementation platform("${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('jar') {
+    archiveFileName = 'can-cache-performance-test.jar'
+    manifest { attributes 'Main-Class': application.mainClass.get() }
 }

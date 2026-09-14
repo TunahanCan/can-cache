@@ -30,9 +30,9 @@ Bu doküman, projeyi **ilk kez gören bir geliştiricinin** tek başına sistemi
 - `can-cache-agent`
   - TCP proxy, upstream discovery, registration, health check, seçim politikaları.
 - `can-cache-integration-tests`
-  - Docker ortamında protokol + metrik + cluster doğrulaması.
+  - Yerel veya Docker ortamında protokol, metrik, agent yönlendirme ve replika onarımı doğrulaması.
 - `can-cache-performance-tests`
-  - JMeter tabanlı NFR senaryoları.
+  - Java yük istemcisi; ısınma, gecikme yüzdelikleri, işlem/bayt hızı ve JSON sonuç raporları.
 
 ### System Context Diagram
 ```mermaid
@@ -200,6 +200,25 @@ flowchart LR
 ---
 
 ## 7) Performans Notları
+
+Yerel kurulum üzerinde testleri çalıştırma:
+
+```bash
+./local-setup.sh start
+./can-cache-integration-tests/run-integration-tests.sh --local
+./can-cache-performance-tests/run-local.sh small
+# 300 saniyede 5 GB başarılı SET değeri hedefi:
+./can-cache-performance-tests/run-local.sh heavy
+```
+
+Çalışan küme gerektirmeyen test istemcisi ve ölçüm testleri:
+
+```bash
+./gradlew :can-cache-integration-tests:test :can-cache-performance-tests:test
+```
+
+Ayrıntılar: [integration test rehberi](can-cache-integration-tests/README.md) ve
+[performans test rehberi](can-cache-performance-tests/README.md).
 
 - Sıcak noktalar: parse maliyeti, network hop sayısı, replication factor.
 - Tuning:

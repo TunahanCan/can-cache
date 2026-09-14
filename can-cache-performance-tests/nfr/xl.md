@@ -1,47 +1,18 @@
-# Extra Large Load NFR (XL)
+# Xl performance profile
 
-## Objective
-Characterise saturation behaviour, capacity headroom, and failure handling by
-pushing the cache node to its upper concurrency limit. This test supports
-capacity planning and burn-in exercises prior to high-scale events.
+32 clients, 256 KiB values, 4 keys/client, 50% reads; 15-second warmup, 300-second measurement.
 
-## Workload model
+Default acceptance requires zero failed requests, successful preparation/warmup,
+and at least one successful measured request. Work runs at maximum closed-loop
+throughput without pacing.
 
-| Parameter | Value |
-| --- | --- |
-| Concurrent users | 100 threads |
-| Ramp-up | 90 seconds |
-| Duration | 900 seconds |
-| Payload | 512 byte values |
-| Think time | 25 ms constant timer |
-| Operations | `set` + `get` + `delete` per iteration |
+Example latency budget (opt-in; calibrate for the machine and topology):
 
-## Success criteria
+```bash
+./can-cache-performance-tests/run-local.sh xl --max-p95-ms 160 --max-p99-ms 250
+```
 
-* **Availability:** ≥ 98.5% successful samples (≤ 1.5% errors).
-* **Latency:**
-  * Average response time ≤ 80 ms.
-  * 95th percentile response time ≤ 160 ms.
-  * 99th percentile response time ≤ 250 ms.
-* **Resource utilisation:** CPU may peak up to 90% but should avoid sustained
-  pegging (> 30 seconds). Heap usage must stay below 85% with no allocation
-  failures or `OutOfMemoryError`.
-* **Stability:** Application remains reachable, accepts new connections, and
-  continues to replicate data without exceeding 1 second of lag.
-
-## Observability and reporting
-
-* Persist detailed metrics to `results/can-cache-xl.jtl` and retain the console
-  summary output for historical comparison.
-* Capture per-second CPU, memory, GC, and network telemetry. Flag any GC pause
-  longer than 250 ms for investigation.
-* Monitor multicast discovery, replication, and snapshot logs to surface back
-  pressure or retry loops triggered by the high load.
-
-## Exit conditions
-
-* Success criteria satisfied for the final 8 minutes of the run.
-* The system remains responsive and recovers to baseline CPU (< 50%) and heap
-  (< 60%) within 5 minutes of test completion.
-* No data loss or cache corruption detected from spot-checks performed after the
-  test (e.g., manual `get` on recently written keys).
+These flags are enforced and recorded in JSON. Latency includes failures and
+connection setup; pacing waits are excluded. Percentiles are conservative
+histogram estimates. CPU, heap and replication lag require separate monitoring.
+See [measurement details](../README.md).

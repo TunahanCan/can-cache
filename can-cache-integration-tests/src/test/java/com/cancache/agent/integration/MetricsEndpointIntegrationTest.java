@@ -1,121 +1,54 @@
 package com.cancache.agent.integration;
 
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
-import java.time.Instant;
+import java.util.List;
+import java.util.regex.Pattern;
 
-import static org.junit.jupiter.api.Assertions.assertAll;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
-class MetricsEndpointIntegrationTest
-{
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(2);
-    private static final Duration EVENTUAL_TIMEOUT = Duration.ofSeconds(30);
-
-    private static IntegrationEnvironment.CacheEndpoint cacheEndpoint;
-    private static IntegrationEnvironment.CacheEndpoint metricsCacheEndpoint;
-    private static IntegrationEnvironment.MetricsEndpoint metricsEndpoint;
-
-    @BeforeAll
-    static void waitForTargets() throws Exception
-    {
-        cacheEndpoint = IntegrationEnvironment.requireCacheEndpoint();
-        metricsCacheEndpoint = IntegrationEnvironment.requireMetricsCacheEndpoint();
-        metricsEndpoint = IntegrationEnvironment.requireMetricsEndpoint();
-        IntegrationEnvironment.awaitCacheReady(cacheEndpoint);
-        IntegrationEnvironment.awaitCacheReady(metricsCacheEndpoint);
+class MetricsEndpointIntegrationTest extends IntegrationTestSupport {
+    @Test
+    void everyNodeExposesCacheAndReplicationMetrics() throws Exception {
+        for (var node : IntegrationEnvironment.nodes()) {
+            try (CanCacheClient client = IntegrationEnvironment.connect(node.cache())) {
+                String key = key("metric-init-" + node.cache().port());
+                assertEquals("STORED", client.set(key, 0, TTL, "value"));
+                assertValue(client, key, "value");
+                assertTrue(client.getValue(key("metric-miss-" + node.cache().port())).isEmpty());
+            }
+            String metrics = IntegrationEnvironment.metrics(node);
+            for (String marker : List.of("# TYPE cache_misses counter", "# TYPE cache_get_seconds summary",
+                    "# TYPE cache_set_seconds summary", "node_id=\"", "role=\"", "hinted_handoff_failures_total{",
+                    "cluster_epoch_increments_total{", "read_repair_attempts_total{", "anti_entropy_runs_total{")) {
+                assertTrue(metrics.contains(marker), node.address() + " missing " + marker);
+            }
+        }
     }
 
     @Test
-    void prometheusEndpointExposesCacheAndClusterMetrics() throws Exception
-    {
-        exerciseCacheCounters();
-
-        String body = fetchMetricsUntil(metricsEndpoint.uri(), MetricsEndpointIntegrationTest::containsExpectedMetrics);
-
-        assertAll(
-                () -> assertContains(body, "# TYPE cache_misses counter"),
-                () -> assertContains(body, "cache_misses_total{"),
-                () -> assertContains(body, "# TYPE cache_get_seconds summary"),
-                () -> assertContains(body, "# TYPE cache_set_seconds summary"),
-                () -> assertContains(body, "node_id=\""),
-                () -> assertContains(body, "role=\""),
-                () -> assertContains(body, "hinted_handoff_failures_total{"),
-                () -> assertContains(body, "cluster_epoch_increments_total{"),
-                () -> assertContains(body, "read_repair_attempts_total{"),
-                () -> assertContains(body, "anti_entropy_runs_total{")
-        );
-    }
-
-    private static void exerciseCacheCounters() throws IOException
-    {
-        try (CanCacheClient client = IntegrationEnvironment.connect(metricsCacheEndpoint)) {
-            client.flushAll();
-            client.set("metrics:hit", 0, 0, "value");
-            client.getValue("metrics:hit");
-            client.getValue("metrics:miss");
+    void missesAndOperationTimersIncreaseAfterVerifiedProtocolTraffic() throws Exception {
+        var node = IntegrationEnvironment.nodes().getFirst();
+        String before = IntegrationEnvironment.metrics(node);
+        // An absent key is looked up locally as well as remotely, so the local cache miss counter must advance.
+        try (CanCacheClient client = IntegrationEnvironment.connect(node.cache())) {
+            for (int i = 0; i < 4; i++) assertTrue(client.getValue(key("metric-delta-" + i)).isEmpty());
         }
+        IntegrationEnvironment.await("Prometheus miss counter delta", () -> {
+            String after = IntegrationEnvironment.metrics(node);
+            assertTrue(sampleSum(after, "cache_misses_total") >= sampleSum(before, "cache_misses_total") + 4);
+            assertTrue(sampleSum(after, "cache_get_seconds_count") >= sampleSum(before, "cache_get_seconds_count") + 4);
+        });
     }
 
-    private static String fetchMetricsUntil(URI uri, MetricsPredicate predicate) throws IOException, InterruptedException
-    {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(REQUEST_TIMEOUT)
-                .build();
-        HttpRequest request = HttpRequest.newBuilder(uri)
-                .timeout(REQUEST_TIMEOUT)
-                .GET()
-                .build();
-
-        IOException lastError = null;
-        Instant deadline = Instant.now().plus(EVENTUAL_TIMEOUT);
-        while (Instant.now().isBefore(deadline)) {
-            try {
-                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                String body = response.body();
-                if (response.statusCode() == 200 && body != null && predicate.matches(body)) {
-                    return body;
-                }
-                lastError = new IOException("Unexpected metrics response status=" + response.statusCode());
-            }
-            catch (IOException error) {
-                lastError = error;
-            }
-            Thread.sleep(250);
-        }
-
-        throw new IOException("Metrics endpoint did not expose expected data at " + uri, lastError);
-    }
-
-    private static boolean containsExpectedMetrics(String body)
-    {
-        return body.contains("# TYPE cache_misses counter")
-                && body.contains("cache_misses_total{")
-                && body.contains("# TYPE cache_get_seconds summary")
-                && body.contains("# TYPE cache_set_seconds summary")
-                && body.contains("node_id=\"")
-                && body.contains("role=\"")
-                && body.contains("hinted_handoff_failures_total{")
-                && body.contains("cluster_epoch_increments_total{")
-                && body.contains("read_repair_attempts_total{")
-                && body.contains("anti_entropy_runs_total{");
-    }
-
-    private static void assertContains(String body, String expected)
-    {
-        assertTrue(body.contains(expected), "Metrics body should contain: " + expected);
-    }
-
-    @FunctionalInterface
-    private interface MetricsPredicate
-    {
-        boolean matches(String body);
+    static double sampleSum(String body, String metric) {
+        Pattern pattern = Pattern.compile("(?m)^" + Pattern.quote(metric) + "(?:\\{[^\\r\\n]*})?\\s+([^\\s]+)");
+        var matcher = pattern.matcher(body);
+        double total = 0;
+        boolean found = false;
+        while (matcher.find()) { total += Double.parseDouble(matcher.group(1)); found = true; }
+        assertTrue(found, "Missing Prometheus sample " + metric);
+        assertTrue(Double.isFinite(total), "Invalid sample " + metric);
+        return total;
     }
 }

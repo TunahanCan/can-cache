@@ -21,8 +21,8 @@
 
 - `can-cache-application`: core cache server (protocol parser, in-memory engine, clustering, replication, hinted handoff, metrics).
 - `can-cache-agent`: hardened TCP edge proxy, registration/discovery service, and live operations dashboard.
-- `can-cache-integration-tests`: Docker-based protocol and metrics integration tests.
-- `can-cache-performance-tests`: JMeter sampler and load profiles (`small/medium/large/xl`).
+- `can-cache-integration-tests`: JUnit protocol, agent routing, replica repair, and metrics tests for local or Docker clusters.
+- `can-cache-performance-tests`: Java load runner with latency/throughput reports and configurable profiles, including 5 GB in 5 minutes.
 
 ### Architecture (end-to-end)
 
@@ -124,6 +124,55 @@ and have discovered one another, then verifies `add/get/set/delete` through the 
 The test uses a unique key with a 60-second TTL and never flushes existing data. Repeating `start` checks the
 running stack; `restart` rebuilds and replaces it. A failed start cleans up the processes it launched.
 
+To generate continuous traffic on this stack (Bash + Python 3):
+
+```bash
+./local-traffic.sh
+# More traffic, or a bounded test run:
+./local-traffic.sh --workers 12 --interval 0.1 --value-size 1024
+./local-traffic.sh --duration 30
+./local-traffic.sh --help
+```
+
+The script sends `set/get` through the agent using six clients by default, renews connections every ten cycles,
+and periodically verifies values through all three cache endpoints. Every two seconds it prints operation/error
+counts, a sample key/value, and the agent's per-node connection and byte counters. Keep the dashboard or
+`./local-setup.sh logs` open to follow traffic. Node reads use cluster routing, so they verify endpoint-visible
+values rather than physical replica storage. Each run uses its own bounded key pool and a 60-second TTL.
+Ctrl-C stops the traffic and leaves the stack running; a run with failed operations exits with status 1.
+
+For a target of **5 GB written in 5 minutes**:
+
+```bash
+./local-traffic.sh --heavy
+# Or choose the amount and duration explicitly:
+./local-traffic.sh --target-gb 5 --duration 300
+```
+
+Heavy mode uses 16 clients, 256 KiB values, no extra pause, and a paced target of 16.67 MB/s. It counts only
+successful `SET` value bytes toward the decimal GB target; `GET`, protocol and replication traffic are additional.
+The output includes written/read GB, average write MB/s, and target progress. Its 64 reused keys hold at most
+16 MiB of raw values before encoding/replication overhead. Node checks and connection renewal occur every 100
+cycles. Explicit options override the preset. Actual throughput depends on the running stack; an unmet target
+or any operation error produces exit status 1, with the actual delivered byte count printed at the end.
+The duration bounds new sends; in-flight requests finish before the final summary.
+
+Run the automated suites against the local stack:
+
+```bash
+# Self-contained test-client and measurement tests; no running cluster required:
+./gradlew :can-cache-integration-tests:test :can-cache-performance-tests:test
+# Start the stack before these commands:
+./can-cache-integration-tests/run-integration-tests.sh --local
+./can-cache-performance-tests/run-local.sh small
+./can-cache-performance-tests/run-local.sh heavy
+```
+
+Integration tests check protocol responses, routing, cross-node consistency, physical replica repair, and metrics.
+The performance runner separates warmup from measurement and reports successful payload bytes, throughput,
+latency percentiles, and errors. See the [integration guide](can-cache-integration-tests/README.md) and
+[performance guide](can-cache-performance-tests/README.md) for Docker runs, profiles, thresholds, and report locations.
+
 All TCP endpoints bind to `127.0.0.1`:
 
 | Service | Client TCP | HTTP | Replication TCP |
@@ -147,6 +196,7 @@ existing packaged builds. If another process owns a required port, startup fails
 - Resolved review findings: [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)
 - Usage and operations guide: `help.md`
 - Agent-specific guide: `can-cache-agent/README.md`
+- Integration test guide: `can-cache-integration-tests/README.md`
 - Performance test guide: `can-cache-performance-tests/README.md`
 
 ---
@@ -160,8 +210,8 @@ existing packaged builds. If another process owns a required port, startup fails
 
 - `can-cache-application`: çekirdek cache sunucusu (protokol ayrıştırma, bellek motoru, kümeleme, replikasyon, hinted handoff, metrik).
 - `can-cache-agent`: çoklu node dağıtımları için sertleştirilmiş TCP edge proxy, kayıt/keşif servisi ve canlı operasyon paneli.
-- `can-cache-integration-tests`: Docker tabanlı protokol ve metrik entegrasyon testleri.
-- `can-cache-performance-tests`: JMeter sampler ve yük profilleri (`small/medium/large/xl`).
+- `can-cache-integration-tests`: yerel veya Docker kümelerinde JUnit protokol, agent yönlendirme, replika onarımı ve metrik testleri.
+- `can-cache-performance-tests`: gecikme/hız raporları ve 5 dakikada 5 GB dahil ayarlanabilir profiller sunan Java yük testi.
 
 ### Uçtan uca mimari
 
@@ -261,6 +311,58 @@ Test, 60 saniye TTL'li benzersiz bir anahtar kullanır ve mevcut verileri topluc
 çalışan sistemi kontrol eder; `restart` yeniden derleyip süreçleri yeniler. Başlatma başarısız olursa yeni açılan
 süreçler kapatılır.
 
+Bu sisteme sürekli veri göndermek için (Bash + Python 3):
+
+```bash
+./local-traffic.sh
+# Daha yoğun trafik veya süreli bir test:
+./local-traffic.sh --workers 12 --interval 0.1 --value-size 1024
+./local-traffic.sh --duration 30
+./local-traffic.sh --help
+```
+
+Script varsayılan olarak altı istemciyle agent üzerinden `set/get` gönderir; her on turda bağlantıları yeniler
+ve düzenli aralıklarla üç cache ucu üzerinden değerleri doğrular. İki saniyede bir işlem/hata sayıları, örnek
+anahtar/değer ve agent'ın node başına bağlantı ve bayt sayaçları yazdırılır. Trafiği izlemek için paneli veya
+`./local-setup.sh logs` komutunu açık tutabilirsiniz. Node okumaları küme yönlendirmesini kullanır; her uçtan
+değerin okunabildiğini doğrular, fiziksel replika depolamasını doğrulamaz. Her çalıştırma kendine özel, sınırlı
+bir anahtar havuzu ve 60 saniye TTL kullanır. Ctrl-C veri göndermeyi durdurur, servisler çalışmaya devam eder;
+işlem hatası oluşan çalıştırmalar çıkış kodu 1 döndürür.
+
+**5 dakikada 5 GB yazma** hedefi için:
+
+```bash
+./local-traffic.sh --heavy
+# Veri miktarını ve süreyi açıkça belirtmek için:
+./local-traffic.sh --target-gb 5 --duration 300
+```
+
+Yoğun mod 16 istemci, 256 KiB değerler ve ek bekleme olmadan 16,67 MB/sn yazma hedefini zamana yayar.
+Ondalık GB hedefine yalnız başarılı `SET` işlemlerinin değer baytları sayılır; `GET`, protokol ve replikasyon
+trafiği buna eklenir. Ekranda yazılan/okunan GB, ortalama yazma MB/sn ve hedef yüzdesi görünür. Yeniden kullanılan
+64 anahtar, kodlama/replikasyon ek yükü hariç en fazla 16 MiB ham değer tutar. Node kontrolleri ve bağlantı
+yenileme her 100 turda yapılır. Elle verilen seçenekler hazır ayarları değiştirir. Gerçek hız çalışan sistemin
+kapasitesine bağlıdır; hedef tamamlanamazsa veya işlem hatası oluşursa çıkış kodu 1 döner ve sonunda gerçekten
+yazılan bayt sayısı gösterilir. Süre dolunca yeni gönderimler durur; başlamış istekler tamamlandıktan sonra
+sonuç yazdırılır.
+
+Otomatik testleri yerel kurulum üzerinde çalıştırmak için:
+
+```bash
+# Test istemcisi ve ölçüm testleri; çalışan küme gerektirmez:
+./gradlew :can-cache-integration-tests:test :can-cache-performance-tests:test
+# Aşağıdaki komutlardan önce yerel kurulumu başlatın:
+./can-cache-integration-tests/run-integration-tests.sh --local
+./can-cache-performance-tests/run-local.sh small
+./can-cache-performance-tests/run-local.sh heavy
+```
+
+Integration testleri protokol yanıtlarını, yönlendirmeyi, node'lar arası tutarlılığı, fiziksel replika onarımını
+ve metrikleri doğrular. Performans testi ısınmayı ölçümden ayırır; başarılı değer baytlarını, işlem hızını,
+gecikme yüzdeliklerini ve hataları raporlar. Docker kullanımı, profiller, eşikler ve rapor konumları için
+[integration rehberine](can-cache-integration-tests/README.md) ve
+[performans rehberine](can-cache-performance-tests/README.md) bakın.
+
 Bütün TCP uçları `127.0.0.1` üzerinde dinler:
 
 | Servis | İstemci TCP | HTTP | Replikasyon TCP |
@@ -285,4 +387,5 @@ başlatma, yeni süreç açılmadan hata verir.
 - Düzeltilen inceleme bulguları: [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)
 - Kullanım ve operasyon rehberi: `help.md`
 - Agent rehberi: `can-cache-agent/README.md`
+- Integration test rehberi: `can-cache-integration-tests/README.md`
 - Performans test rehberi: `can-cache-performance-tests/README.md`

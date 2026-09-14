@@ -16,4 +16,4 @@ RUN ./gradlew --no-daemon :can-cache-integration-tests:dependencies \
 
 COPY can-cache-integration-tests/src can-cache-integration-tests/src
 
-CMD ["./gradlew", "--no-daemon", ":can-cache-integration-tests:test"]
+CMD ["./gradlew", "--no-daemon", ":can-cache-integration-tests:integrationTest"]

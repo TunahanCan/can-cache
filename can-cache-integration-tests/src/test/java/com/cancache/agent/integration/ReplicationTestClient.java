@@ -1,6 +1,8 @@
 package com.cancache.agent.integration;
 
 import java.io.Closeable;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -27,8 +29,8 @@ final class ReplicationTestClient implements Closeable
     private ReplicationTestClient(Socket socket) throws IOException
     {
         this.socket = socket;
-        this.input = new DataInputStream(socket.getInputStream());
-        this.output = new DataOutputStream(socket.getOutputStream());
+        this.input = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+        this.output = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
     }
 
     static ReplicationTestClient connect(String host, int port) throws IOException
@@ -40,18 +42,17 @@ final class ReplicationTestClient implements Closeable
         return new ReplicationTestClient(socket);
     }
 
-    static Endpoint endpoint(String hostEnv, String portEnv, String fallbackHost, int fallbackPort)
-    {
-        String host = Optional.ofNullable(System.getenv(hostEnv))
-                .map(String::trim)
-                .filter(value -> !value.isBlank())
-                .orElse(fallbackHost);
-        int port = Optional.ofNullable(System.getenv(portEnv))
-                .map(String::trim)
-                .filter(value -> !value.isBlank())
-                .map(Integer::parseInt)
-                .orElse(fallbackPort);
-        return new Endpoint(host, port);
+    static ReplicationTestClient connect(Endpoint endpoint) throws IOException {
+        return connect(endpoint.host(), endpoint.port());
+    }
+
+    boolean delete(String key) throws IOException {
+        byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+        output.writeByte('D');
+        output.writeInt(bytes.length);
+        output.write(bytes);
+        output.flush();
+        return input.readByte() == RESP_TRUE;
     }
 
     boolean set(String key, String value, long expireAtMillis) throws IOException
@@ -84,6 +85,7 @@ final class ReplicationTestClient implements Closeable
             throw new EOFException("Unexpected replication get response: " + response);
         }
         int valueLength = input.readInt();
+        if (valueLength < 0 || valueLength > 2 * 1024 * 1024) throw new IOException("Invalid replication length: " + valueLength);
         byte[] valueBytes = input.readNBytes(valueLength);
         if (valueBytes.length != valueLength) {
             throw new EOFException("Expected " + valueLength + " bytes but received " + valueBytes.length);

@@ -10,9 +10,31 @@ java {
 
 dependencies {
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testImplementation 'com.fasterxml.jackson.core:jackson-databind:2.22.0'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
 }
 
 tasks.named('test') {
-    doNotTrackState('The test outcome depends on the external CAN_CACHE_* topology.')
+    useJUnitPlatform { excludeTags 'integration' }
+}
+
+tasks.register('integrationTest', Test) {
+    group = 'verification'
+    description = 'Exercises a running agent/cache topology (defaults to local-setup.sh endpoints).'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'integration'
+        if (System.getenv('CAN_CACHE_RUN_DESTRUCTIVE') != 'true') {
+            excludeTags 'destructive'
+        }
+    }
+    maxParallelForks = 1
+    systemProperty 'junit.jupiter.execution.parallel.enabled', 'false'
+    doNotTrackState('Integration results depend on the running CAN_CACHE_* topology.')
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+    }
+    shouldRunAfter tasks.named('test')
 }

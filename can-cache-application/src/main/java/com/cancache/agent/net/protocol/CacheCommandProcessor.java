@@ -22,6 +22,7 @@ public final class CacheCommandProcessor
 {
     private static final byte[] CRLF = new byte[]{'\r', '\n'};
     private static final long THIRTY_DAYS_SECONDS = 60L * 60L * 24L * 30L;
+    private static final BigInteger MAX_UNSIGNED_64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
     private final ClusterClient clusterClient;
     private final int maxItemSize;
     private final int maxCasRetries;
@@ -339,7 +340,7 @@ public final class CacheCommandProcessor
         BigInteger delta;
         try {
             delta = new BigInteger(parts[2]);
-            if (delta.signum() < 0) {
+            if (delta.signum() < 0 || delta.bitLength() > 64) {
                 throw new NumberFormatException();
             }
         } catch (NumberFormatException e) {
@@ -359,7 +360,11 @@ public final class CacheCommandProcessor
                         : handleSimpleLine("CLIENT_ERROR cannot increment or decrement non-numeric value");
             }
             BigInteger numeric = new BigInteger(currentValue);
-            BigInteger updated = increment ? numeric.add(delta) : numeric.subtract(delta);
+            if (numeric.bitLength() > 64) {
+                return noreply ? CommandResult.continueWithoutResponse()
+                        : handleSimpleLine("CLIENT_ERROR cannot increment or decrement non-numeric value");
+            }
+            BigInteger updated = increment ? numeric.add(delta).and(MAX_UNSIGNED_64) : numeric.subtract(delta);
             if (updated.signum() < 0) {
                 updated = BigInteger.ZERO;
             }
