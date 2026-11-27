@@ -3,6 +3,7 @@ plugins {
 }
 
 def quarkusJvmArgs = [
+        '--enable-native-access=ALL-UNNAMED',
         '--add-opens=java.base/java.lang=ALL-UNNAMED',
         '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED'
 ]
@@ -13,6 +14,8 @@ java {
     }
 }
 
+def quarkusJava = javaToolchains.launcherFor(java.toolchain)
+
 dependencies {
     implementation enforcedPlatform(
             "${quarkusPlatformGroupId}:${quarkusPlatformArtifactId}:${quarkusPlatformVersion}")
@@ -20,15 +23,23 @@ dependencies {
     implementation 'io.quarkus:quarkus-vertx'
     implementation 'io.quarkus:quarkus-micrometer-registry-prometheus'
 
+    // Quarkus chooses an available Linux transport; versions come from its BOM.
+    for (arch in ['linux-x86_64', 'linux-aarch_64']) {
+        runtimeOnly "io.netty:netty-transport-native-epoll::${arch}"
+        runtimeOnly "io.netty:netty-transport-native-io_uring::${arch}"
+    }
+
     testImplementation 'io.quarkus:quarkus-junit'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 quarkus {
     buildForkOptions {
+        executable = quarkusJava.get().executablePath.asFile.absolutePath
         jvmArgs(quarkusJvmArgs)
     }
     codeGenForkOptions {
+        executable = quarkusJava.get().executablePath.asFile.absolutePath
         jvmArgs(quarkusJvmArgs)
     }
 }

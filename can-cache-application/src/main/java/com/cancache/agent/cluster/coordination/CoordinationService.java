@@ -63,6 +63,7 @@ public class CoordinationService implements AutoCloseable {
     private final long antiEntropyIntervalMillis;
     private final int remoteNodePoolSize;
     private final int remoteNodeRequestQueueCapacity;
+    private final int maxReplicationValueBytes;
     private final Vertx vertx;
     private final ExecutorService taskExecutor;
     private final ConnectionPoolManager connectionPoolManager;
@@ -107,6 +108,7 @@ public class CoordinationService implements AutoCloseable {
         this.antiEntropyIntervalMillis = Math.max(0L, coordination.antiEntropyIntervalMillis());
         this.remoteNodePoolSize = coordination.remoteNodePoolSize();
         this.remoteNodeRequestQueueCapacity = coordination.remoteNodeRequestQueueCapacity();
+        this.maxReplicationValueBytes = ReplicationLimits.maxValueBytes(properties.cancache().maxItemSizeBytes());
         this.vertx = vertx;
         ThreadFactory threadFactory = Thread.ofVirtual().name("coordination-task-", 0).factory();
         this.taskExecutor = new ThreadPoolExecutor(
@@ -307,6 +309,7 @@ public class CoordinationService implements AutoCloseable {
         RemoteNode replayTarget = null;
         RemoteMember replayMember = null;
         RemoteNode pendingRemoval = null;
+        RemoteMember bootstrapRetry = null;
 
         synchronized (membershipLock) {
             RemoteMember existing = members.get(nodeId);
@@ -321,6 +324,7 @@ public class CoordinationService implements AutoCloseable {
                 existing.resetBootstrap();
             } else {
                 handshakeRequired = false;
+                bootstrapRetry = existing;
                 existing.updateLastSeen(now, remoteEpoch);
                 clusterState.observeEpoch(remoteEpoch);
                 if (existing.shouldReplayHints(now, hintReplayIntervalMillis)) {
@@ -332,6 +336,9 @@ public class CoordinationService implements AutoCloseable {
         }
 
         if (!handshakeRequired) {
+            // Failed snapshots are retried on a later heartbeat. The member's
+            // bootstrap guard prevents concurrent or already completed copies.
+            bootstrapFrom(bootstrapRetry);
             if (shouldReplayHints && replayTarget != null) {
                 hintedHandoffService.replay(nodeId, replayTarget);
                 replayMember.markHintReplayed(System.currentTimeMillis());
@@ -359,6 +366,7 @@ public class CoordinationService implements AutoCloseable {
 
                 RemoteNode remoteNode = newRemoteNode(nodeId, host, port);
                 RemoteMember newMember = new RemoteMember(remoteNode, idBytes, host, port, updateTime, join.epoch());
+                if (!runBootstrap) newMember.completeBootstrap(true);
                 members.put(nodeId, newMember);
                 ring.addNode(remoteNode, idBytes);
                 LOG.infof("Discovered new cluster member %s at %s:%d", nodeId, host, port);
@@ -376,6 +384,7 @@ public class CoordinationService implements AutoCloseable {
                 RemoteNode remoteNode = newRemoteNode(nodeId, host, port);
                 previousNode = current.node();
                 current.replace(remoteNode, idBytes, host, port, updateTime, join.epoch());
+                if (!runBootstrap) current.completeBootstrap(true);
                 ring.addNode(remoteNode, idBytes);
                 LOG.infof("Cluster member %s moved to %s:%d", nodeId, host, port);
 
@@ -431,6 +440,7 @@ public class CoordinationService implements AutoCloseable {
             }
 
             int remoteIdLength = in.readInt();
+            ReplicationLimits.requireLength(remoteIdLength, ReplicationLimits.MAX_KEY_BYTES);
             byte[] remoteIdBytes = in.readNBytes(remoteIdLength);
             if (remoteIdBytes.length != remoteIdLength) {
                 throw new EOFException("Incomplete join response payload");
@@ -473,14 +483,9 @@ public class CoordinationService implements AutoCloseable {
             out.writeByte(NodeProtocol.CMD_STREAM);
             pooledSocket.flush();
 
-            long now = System.currentTimeMillis();
             while (true) {
-                byte marker;
-                try {
-                    marker = in.readByte();
-                } catch (EOFException eof) {
-                    break;
-                }
+                // Only the explicit end marker proves that the snapshot is complete.
+                byte marker = in.readByte();
                 if (marker == NodeProtocol.STREAM_END_MARKER) {
                     break;
                 }
@@ -492,12 +497,16 @@ public class CoordinationService implements AutoCloseable {
                 int valueLen = in.readInt();
                 long expireAt = in.readLong();
 
+                ReplicationLimits.requireLength(keyLen, ReplicationLimits.MAX_KEY_BYTES);
+                ReplicationLimits.requireLength(valueLen, maxReplicationValueBytes);
+
                 byte[] keyBytes = in.readNBytes(keyLen);
                 byte[] valueBytes = in.readNBytes(valueLen);
                 if (keyBytes.length != keyLen || valueBytes.length != valueLen) {
                     throw new EOFException("Incomplete stream payload");
                 }
 
+                long now = System.currentTimeMillis();
                 if (expireAt > 0L && expireAt <= now) continue;
 
                 String key = new String(keyBytes, StandardCharsets.UTF_8);
@@ -718,7 +727,7 @@ public class CoordinationService implements AutoCloseable {
 
     private RemoteNode newRemoteNode(String nodeId, String host, int port) {
         return new RemoteNode(nodeId, host, port, replicationConfig.connectTimeoutMillis(), vertx,
-                remoteNodePoolSize, remoteNodeRequestQueueCapacity);
+                remoteNodePoolSize, remoteNodeRequestQueueCapacity, maxReplicationValueBytes);
     }
 
     private void cancelTimer(long timerId) {

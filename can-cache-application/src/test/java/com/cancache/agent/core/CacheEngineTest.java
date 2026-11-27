@@ -62,6 +62,13 @@ class CacheEngineTest
     @Nested
     class SetAndGetBehavior
     {
+        @Test
+        void shouldSaturateTtlThatExceedsMillisecondRange()
+        {
+            assertTrue(engine.set("forever", "value", Duration.ofSeconds(Long.MAX_VALUE)));
+            assertEquals("value", engine.get("forever"));
+        }
+
         /**
          * Verifies that set and get calls preserve the value and update the metrics accordingly.
          */
@@ -120,6 +127,30 @@ class CacheEngineTest
             assertTrue(setSuccess, "Set with extreme TTL should succeed");
             assertEquals("value", engine.get("forever"), "Value should be accessible");
             assertTrue(engine.exists("forever"), "Key should exist");
+        }
+    }
+
+    @Test
+    void capacitySmallerThanSegmentCountRemainsAnUpperBound()
+    {
+        assertConfiguredCapacity(16, 3);
+    }
+
+    @Test
+    void allConfiguredCapacityIsAvailableWhenSegmentsDoNotDivideItEvenly()
+    {
+        assertConfiguredCapacity(4, 7);
+    }
+
+    private void assertConfiguredCapacity(int segments, int capacity)
+    {
+        try (var bounded = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8)
+                .segments(segments).maxCapacity(capacity).vertx(vertx).build()) {
+            for (int i = 0; i < 100; i++) {
+                assertTrue(bounded.set("key-" + i, "value"));
+                assertTrue(bounded.size() <= capacity);
+            }
+            assertEquals(capacity, bounded.size());
         }
     }
 

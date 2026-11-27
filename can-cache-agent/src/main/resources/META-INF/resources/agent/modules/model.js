@@ -1,9 +1,15 @@
 import { number } from "./format.js";
+import { createComparisonState } from "./comparison.js";
 
 export function createDashboardState() {
     return { autoRefresh: true, payload: null, stale: false, view: "overview",
         nodeFilter: "ALL", search: "", eventFilter: "ALL", range: 90, samples: [], previous: null,
-        dialogAddress: null, dialogOpenerKey: null };
+        dialogAddress: null, dialogOpenerKey: null, nodeSort: "name", comparison: createComparisonState() };
+}
+
+export function agentReady(data) {
+    return Boolean(data?.listening && data?.accepting && number(data.healthyInstances) > 0
+        && (!data.agent?.registrationEnabled || data.registrationListening));
 }
 
 export function agentEndpoints(data, hostname = location.hostname) {

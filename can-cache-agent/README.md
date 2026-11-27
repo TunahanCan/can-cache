@@ -21,7 +21,7 @@
 - Health checks and upstream status tracking.
 - Selection policies: `RR` and `LEAST_CONN`.
 - Terminal dashboard (`tui`) and configurable dashboard modes.
-- Responsive admin dashboard with light/dark themes, instance details, endpoint port map, and live traffic (`GET /agent/`).
+- Responsive admin dashboard with light/dark themes, instance details, endpoint port map, live traffic, node comparison, and CSV traffic export (`GET /agent/`).
 - REST status endpoint for connected instances and recent connection state (`GET /agent/instances`).
 - Liveness/readiness checks and Prometheus metrics.
 - Connection admission limits, dial failover, passive node ejection, and graceful draining.
@@ -78,12 +78,20 @@ http://localhost:8080/agent/
 ```
 
 The sidebar opens the cluster overview, searchable instance list, port map, recent completed connections, and
-events. Each instance has a detail drawer with its cache/HTTP/replication ports, health check result, lease dates,
+events, plus a comparison view for 2–4 nodes. Each instance has a detail drawer with its cache/HTTP/replication ports, health check result, lease dates,
 connection counters, and traffic. Agent proxy, registration, and HTTP ports are shown separately. Port buttons
 copy the corresponding endpoint. The panel refreshes every three seconds; polling can be paused, refreshed
 manually, or exported as a JSON snapshot. The traffic chart uses counter changes observed while the page is open,
 with selectable 90-second, 3-minute, and 5-minute windows. Missing data stays unknown and failed refreshes visibly
 mark the last snapshot as stale. The interface supports mobile screens and remembers the selected theme.
+
+The comparison view aligns node samples and shows incoming/outgoing/combined byte rates, active and pending
+connections, observed traffic share among selected nodes, and interval error changes beside lifetime counters.
+Sort the instance list by load, total traffic, or errors and add nodes to the comparison directly. Export the
+shared observed intervals as CSV. History stays in this browser session for at most five minutes; restart,
+counter resets, missing nodes, stale responses, and paused polling are shown as gaps or unavailable rates.
+These counters cover traffic through this agent; they do not measure cache replication, operations per second,
+or command latency.
 
 The underlying status API is:
 
@@ -113,7 +121,7 @@ Package + run:
 
 ```bash
 ./gradlew :can-cache-agent:build
-java -jar can-cache-agent/build/quarkus-app/quarkus-run.jar
+java --enable-native-access=ALL-UNNAMED -jar can-cache-agent/build/quarkus-app/quarkus-run.jar
 ```
 
 ### Key configuration
@@ -200,13 +208,20 @@ Admin panelini açın:
 http://localhost:8080/agent/
 ```
 
-Sol menüden küme özeti, aranabilir instance listesi, port haritası, son tamamlanan bağlantılar ve olaylar açılır.
+Sol menüden küme özeti, aranabilir instance listesi, 2–4 node için Karşılaştırma ekranı, port haritası, son tamamlanan bağlantılar ve olaylar açılır.
 Instance detay paneli; cache/HTTP/replikasyon portlarını, sağlık kontrolünü, kayıt tarihlerini, bağlantı sayaçlarını
 ve trafiği gösterir. Agent'ın proxy, registration ve HTTP portları ayrı gösterilir. Port düğmeleri ilgili adresi
 kopyalar. Panel üç saniyede bir yenilenir; otomatik yenileme duraklatılabilir, elle yenilenebilir ve anlık durum
 JSON olarak indirilebilir. Trafik grafiği sayfa açıkken gözlenen sayaç farklarını 90 saniye, 3 dakika veya 5 dakika
 aralığında gösterir. Eksik bilgiler bilinmiyor olarak kalır; yenileme hatası son verinin güncel olmadığını açıkça
 belirtir. Arayüz mobil ekranlara uyum sağlar ve seçilen temayı hatırlar.
+
+Karşılaştırma ekranı aynı zaman aralıklarında giriş/çıkış/toplam byte hızını, aktif ve bekleyen bağlantıları,
+seçili node'lar arasındaki gözlenen trafik payını ve hata artışını gösterir. Toplam sayaçlar ayrıca etiketlenir.
+Instance listesi yük, toplam trafik veya hataya göre sıralanabilir; node'lar buradan karşılaştırmaya eklenebilir.
+Ortak ölçüm aralıkları CSV olarak indirilebilir. Geçmiş yalnız bu tarayıcı oturumunda en fazla beş dakika tutulur;
+restart, sayaç sıfırlanması, kaybolan node, eski yanıt ve duraklatma ölçüm boşluğu olarak gösterilir.
+Sayaçlar agent üzerinden geçen trafiği kapsar; cache replikasyonunu, işlem/saniye sayısını veya komut gecikmesini ölçmez.
 
 Panelin kullandığı durum API'si:
 
@@ -236,7 +251,7 @@ Paketleyip çalıştırma:
 
 ```bash
 ./gradlew :can-cache-agent:build
-java -jar can-cache-agent/build/quarkus-app/quarkus-run.jar
+java --enable-native-access=ALL-UNNAMED -jar can-cache-agent/build/quarkus-app/quarkus-run.jar
 ```
 
 ### Önemli konfigürasyon alanları

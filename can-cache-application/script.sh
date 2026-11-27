@@ -16,4 +16,4 @@ if [[ ! -f "${TARGET_JAR}" ]]; then
 fi
 
 echo "[run-prod] Starting can-cache from ${TARGET_JAR}" >&2
-exec java -jar "${TARGET_JAR}" "$@"
+exec java --enable-native-access=ALL-UNNAMED -jar "${TARGET_JAR}" "$@"

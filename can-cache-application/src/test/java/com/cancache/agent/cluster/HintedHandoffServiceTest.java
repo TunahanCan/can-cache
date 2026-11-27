@@ -6,6 +6,10 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -100,7 +104,91 @@ class HintedHandoffServiceTest
         }
     }
 
-    private static final class FakeNode implements Node<String, String>
+    @Test
+    void concurrentReplayWaitsForAnInFlightHintBeforeRemovingItsQueue() throws Exception
+    {
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch failFirst = new CountDownLatch(1);
+        CountDownLatch secondEntered = new CountDownLatch(1);
+        AtomicBoolean fail = new AtomicBoolean(true);
+        Node<String, String> target = new FakeNode() {
+            @Override
+            public boolean set(String key, String value, Duration ttl) {
+                if (key.equals("first") && fail.compareAndSet(true, false)) {
+                    firstEntered.countDown();
+                    try {
+                        if (!failFirst.await(5, TimeUnit.SECONDS)) throw new AssertionError("Replay not released");
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException(error);
+                    }
+                    throw new IllegalStateException("temporary outage");
+                }
+                if (key.equals("second")) secondEntered.countDown();
+                return super.set(key, value, ttl);
+            }
+        };
+        service.recordSet("node", "first", "value", null);
+        service.recordSet("node", "second", "value", null);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> service.replay("node", target));
+            assertTrue(firstEntered.await(1, TimeUnit.SECONDS));
+            CountDownLatch replayStarted = new CountDownLatch(1);
+            var second = workers.submit(() -> {
+                replayStarted.countDown();
+                service.replay("node", target);
+            });
+            try {
+                assertTrue(replayStarted.await(1, TimeUnit.SECONDS));
+                assertFalse(secondEntered.await(100, TimeUnit.MILLISECONDS),
+                        "a second replay must not overtake an in-flight hint");
+            } finally {
+                failFirst.countDown();
+            }
+            first.get(1, TimeUnit.SECONDS);
+            second.get(1, TimeUnit.SECONDS);
+        }
+        assertEquals(2, metrics.counter("hinted_handoff_replayed_total").get());
+        assertEquals(0, service.pendingFor("node"));
+    }
+
+    @Test
+    void concurrentRecordingAndReplayDoNotLoseHints() throws Exception
+    {
+        int hintCount = 10_000;
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicBoolean recording = new AtomicBoolean(true);
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var writer = workers.submit(() -> {
+                start.await();
+                try {
+                    for (int i = 0; i < hintCount; i++) {
+                        service.recordSet("node", "key-" + i, "value", null);
+                        Thread.yield();
+                    }
+                } finally {
+                    recording.set(false);
+                }
+                return null;
+            });
+            var replay = workers.submit(() -> {
+                start.await();
+                do {
+                    service.replay("node", node);
+                    Thread.yield();
+                } while (recording.get() || service.pendingFor("node") > 0);
+                return null;
+            });
+            start.countDown();
+            writer.get(10, TimeUnit.SECONDS);
+            replay.get(10, TimeUnit.SECONDS);
+        }
+        assertEquals(hintCount, node.setCallCount());
+        assertEquals(hintCount, metrics.counter("hinted_handoff_replayed_total").get());
+        assertEquals(0, service.pendingFor("node"));
+    }
+
+    private static class FakeNode implements Node<String, String>
     {
         private boolean throwSet;
         private int setCalls;

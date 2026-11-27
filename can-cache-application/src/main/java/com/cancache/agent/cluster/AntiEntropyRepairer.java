@@ -4,6 +4,7 @@ import com.cancache.agent.core.CacheEngine;
 import com.cancache.agent.core.StoredValueCodec;
 import com.cancache.agent.metric.Counter;
 import com.cancache.agent.metric.MetricsRegistry;
+import io.vertx.core.Context;
 import org.jboss.logging.Logger;
 
 import java.nio.charset.StandardCharsets;
@@ -16,7 +17,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 public final class AntiEntropyRepairer
@@ -31,8 +31,9 @@ public final class AntiEntropyRepairer
     private final int repairRatePerSecond;
     // Keep only unfinished key/replica positions across runs, never cached values or TTLs.
     private final Map<String, Integer> pendingEntries = new HashMap<>();
-    private final AtomicLong nextRepairNanos = new AtomicLong();
+    private long nextRepairNanos;
     private final LongSupplier nanoTime;
+    private final NanosSleeper sleeper;
     private final Counter runs;
     private final Counter repairs;
     private final Counter conflicts;
@@ -56,7 +57,7 @@ public final class AntiEntropyRepairer
                                int repairRatePerSecond)
     {
         this(ring, localNode, localEngine, replicationFactor, metrics,
-                maxRepairsPerRun, repairRatePerSecond, System::nanoTime);
+                maxRepairsPerRun, repairRatePerSecond, System::nanoTime, TimeUnit.NANOSECONDS::sleep);
     }
 
     AntiEntropyRepairer(ConsistentHashRing<Node<String, String>> ring,
@@ -66,7 +67,8 @@ public final class AntiEntropyRepairer
                         MetricsRegistry metrics,
                         int maxRepairsPerRun,
                         int repairRatePerSecond,
-                        LongSupplier nanoTime)
+                        LongSupplier nanoTime,
+                        NanosSleeper sleeper)
     {
         this.ring = Objects.requireNonNull(ring, "ring");
         this.localNode = Objects.requireNonNull(localNode, "localNode");
@@ -75,14 +77,27 @@ public final class AntiEntropyRepairer
         this.maxRepairsPerRun = Math.max(1, maxRepairsPerRun);
         this.repairRatePerSecond = Math.max(0, repairRatePerSecond);
         this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
+        this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
+        this.nextRepairNanos = nanoTime.getAsLong();
         this.runs = counter(metrics, "anti_entropy_runs_total");
         this.repairs = counter(metrics, "anti_entropy_repairs_total");
         this.conflicts = counter(metrics, "anti_entropy_conflicts_total");
         this.failures = counter(metrics, "anti_entropy_failures_total");
     }
 
-    public synchronized void runOnce()
+    public void runOnce()
     {
+        if (Context.isOnEventLoopThread()) {
+            throw new IllegalStateException("Anti-entropy repair must run on a worker or virtual thread");
+        }
+        synchronized (this) {
+            runSweep();
+        }
+    }
+
+    private void runSweep()
+    {
+        if (Thread.currentThread().isInterrupted()) return;
         increment(runs);
         Set<String> liveKeys = new HashSet<>();
         localEngine.forEachEntry((key, valueBytes, engineExpireAt) -> liveKeys.add(key));
@@ -120,12 +135,20 @@ public final class AntiEntropyRepairer
             pendingEntries.remove(key);
             return;
         }
-        if (!tryAcquireRepairSlot()) {
-            return;
-        }
         for (int index = nextReplica; index < remoteReplicas.size(); index++) {
             if (repairBudget.get() <= 0) {
                 pendingEntries.put(key, index);
+                return;
+            }
+            if (!awaitRepairSlot()) {
+                pendingEntries.put(key, index);
+                repairBudget.set(0);
+                return;
+            }
+            // Pacing may wait; do not extend an entry's original expiration.
+            ttl = ttlForRepair(value, engineExpireAt, System.currentTimeMillis());
+            if (Duration.ZERO.equals(ttl)) {
+                pendingEntries.remove(key);
                 return;
             }
             repairReplica(key, value, ttl, remoteReplicas.get(index));
@@ -134,23 +157,36 @@ public final class AntiEntropyRepairer
         pendingEntries.remove(key);
     }
 
-    private boolean tryAcquireRepairSlot()
+    private boolean awaitRepairSlot()
     {
+        if (Thread.currentThread().isInterrupted()) return false;
         if (repairRatePerSecond <= 0) {
             return true;
         }
         long now = nanoTime.getAsLong();
-        long interval = TimeUnit.SECONDS.toNanos(1) / repairRatePerSecond;
-        while (true) {
-            long next = nextRepairNanos.get();
-            if (now < next) {
+        long remaining = nextRepairNanos - now;
+        // Waiting here uses the coordination worker, never the Vert.x event loop.
+        // Skipping a slot instead would defer almost all fast checks until the
+        // next scheduled sweep, starving keys behind already healthy replicas.
+        while (remaining > 0L) {
+            try {
+                sleeper.sleep(remaining);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
                 return false;
             }
-            long updated = now + interval;
-            if (nextRepairNanos.compareAndSet(next, updated)) {
-                return true;
-            }
+            if (Thread.currentThread().isInterrupted()) return false;
+            now = nanoTime.getAsLong();
+            remaining = nextRepairNanos - now;
         }
+        long interval = Math.max(1L, TimeUnit.SECONDS.toNanos(1) / repairRatePerSecond);
+        nextRepairNanos = now + interval;
+        return true;
+    }
+
+    @FunctionalInterface
+    interface NanosSleeper {
+        void sleep(long nanos) throws InterruptedException;
     }
 
     private void repairReplica(String key, String value, Duration ttl, Node<String, String> replica)

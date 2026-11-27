@@ -23,6 +23,7 @@ final class CacheSegment<K>
     private final int capacity;
     private final LinkedHashMap<K, CacheValue> map =
             new LinkedHashMap<>(16, 0.75f, true);
+    private final ExpirationIndex<K> expirations = new ExpirationIndex<>();
     private final EvictionPolicy<K> policy;
     private final CacheEngine.RemovalListener<K> removalListener;
 
@@ -66,6 +67,7 @@ final class CacheSegment<K>
             policy.recordAccess(key);
             if (existing != null) {
                 map.put(key, v);
+                expirations.update(key, v.expireAtMillis());
                 return true;
             }
 
@@ -76,6 +78,7 @@ final class CacheSegment<K>
                 }
                 K victim = decision.evictKey();
                 if (victim != null && map.remove(victim) != null) {
+                    expirations.remove(victim);
                     policy.onRemove(victim);
                     notifyRemoval(victim);
                 }
@@ -87,12 +90,14 @@ final class CacheSegment<K>
                     }
                     K victim = it.next().getKey();
                     it.remove();
+                    expirations.remove(victim);
                     policy.onRemove(victim);
                     notifyRemoval(victim);
                 }
             }
 
             map.put(key, v);
+            expirations.update(key, v.expireAtMillis());
             return true;
         } finally { lock.unlock(); }
     }
@@ -101,6 +106,7 @@ final class CacheSegment<K>
         try {
             CacheValue removed = map.remove(key);
             if (removed != null) {
+                expirations.remove(key);
                 policy.onRemove(key);
                 notifyRemoval(key);
             }
@@ -117,6 +123,7 @@ final class CacheSegment<K>
                 return false;
             }
             map.remove(key);
+            expirations.remove(key);
             policy.onRemove(key);
             notifyRemoval(key);
             return true;
@@ -138,6 +145,7 @@ final class CacheSegment<K>
             }
             if (decision.removeExisting() && existing != null) {
                 if (map.remove(key) != null) {
+                    expirations.remove(key);
                     policy.onRemove(key);
                     if (decision.notifyRemoval()) {
                         notifyRemoval(key);
@@ -147,6 +155,7 @@ final class CacheSegment<K>
             }
             if (decision.success() && decision.newValue() != null) {
                 map.put(key, decision.newValue());
+                expirations.update(key, decision.newValue().expireAtMillis());
             }
             return new CasResult(decision.success(), decision.newValue());
         } finally {
@@ -155,6 +164,30 @@ final class CacheSegment<K>
     }
     int size() {
         lock.lock(); try { return map.size(); } finally { lock.unlock(); }
+    }
+
+    int expirationEntryCount() {
+        lock.lock(); try { return expirations.size(); } finally { lock.unlock(); }
+    }
+
+    int expireEntries(long now) {
+        lock.lock();
+        try {
+            int removed = 0;
+            K key;
+            while ((key = expirations.pollExpired(now)) != null) {
+                if (map.remove(key) != null) {
+                    policy.onRemove(key);
+                    removed++;
+                    // The deadline is already removed, so a listener may safely
+                    // reinsert this key without the old expiry deleting it.
+                    notifyRemoval(key);
+                }
+            }
+            return removed;
+        } finally {
+            lock.unlock();
+        }
     }
 
     void forEach(BiConsumer<K, CacheValue> consumer) {
@@ -178,12 +211,14 @@ final class CacheSegment<K>
         lock.lock();
         try {
             if (map.isEmpty()) {
+                expirations.clear();
                 return;
             }
             for (K key : map.keySet()) {
                 policy.onRemove(key);
             }
             map.clear();
+            expirations.clear();
         } finally {
             lock.unlock();
         }

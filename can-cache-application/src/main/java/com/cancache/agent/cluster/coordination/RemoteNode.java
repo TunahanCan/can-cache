@@ -2,6 +2,7 @@ package com.cancache.agent.cluster.coordination;
 
 import com.cancache.agent.cluster.Node;
 import com.cancache.agent.constants.NodeProtocol;
+import io.vertx.core.Context;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -53,6 +54,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     private final long requestTimeoutNanos;
     private final NetClient netClient;
     private final int maxPoolSize;
+    private final int maxResponseBytes;
     private final BlockingQueue<PooledConnection> pool;
     private final Set<PooledConnection> allConnections = ConcurrentHashMap.newKeySet();
     private final AtomicInteger openConnections = new AtomicInteger();
@@ -73,6 +75,13 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     public RemoteNode(String id, String host, int port, int connectTimeoutMillis, Vertx vertx,
                       int maxPoolSize, int requestQueueCapacity)
     {
+        this(id, host, port, connectTimeoutMillis, vertx, maxPoolSize, requestQueueCapacity,
+                ReplicationLimits.maxValueBytes(1_048_576));
+    }
+
+    RemoteNode(String id, String host, int port, int connectTimeoutMillis, Vertx vertx,
+               int maxPoolSize, int requestQueueCapacity, int maxResponseBytes)
+    {
         this.id = Objects.requireNonNull(id, "id");
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
@@ -80,6 +89,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         this.requestTimeoutMillis = Math.max(5_000L, this.connectTimeoutMillis * 2L);
         this.requestTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(this.requestTimeoutMillis);
         this.maxPoolSize = maxPoolSize > 0 ? Math.max(1, maxPoolSize) : Math.max(2, Runtime.getRuntime().availableProcessors());
+        this.maxResponseBytes = Math.max(1, maxResponseBytes);
         this.pool = new LinkedBlockingQueue<>(this.maxPoolSize);
 
         int connectTimeoutMillisValue = (int) this.connectTimeoutMillis;
@@ -158,7 +168,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
                 .appendInt(keyBytes.length)
                 .appendBytes(keyBytes);
         return execute(connection ->
-                send(connection, request, new GetResponseParser()));
+                send(connection, request, new GetResponseParser(maxResponseBytes)));
     }
 
     @Override
@@ -207,6 +217,9 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
 
     private <T> T execute(Function<PooledConnection, CompletableFuture<T>> action)
     {
+        if (Context.isOnEventLoopThread()) {
+            throw new IllegalStateException("Remote node commands must run on a worker or virtual thread");
+        }
         if (Thread.currentThread().isVirtual())
         {
             return executeInternal(action);
@@ -274,8 +287,11 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
 
     private <T> T awaitResult(CompletableFuture<T> future, ConnectionLease lease)
     {
+        boolean succeeded = false;
         try {
-            return future.get(requestTimeoutMillis, TimeUnit.MILLISECONDS);
+            T result = future.get(requestTimeoutMillis, TimeUnit.MILLISECONDS);
+            succeeded = true;
+            return result;
         } catch (TimeoutException e) {
             lease.discard(e);
             throw communicationError("Request to node timed out", e);
@@ -296,6 +312,8 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
             Thread.currentThread().interrupt();
             lease.discard(e);
             throw communicationError("Interrupted while waiting for remote response", e);
+        } finally {
+            if (!succeeded) failedRequests.incrementAndGet();
         }
     }
 
@@ -325,7 +343,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
                 if (openConnections.compareAndSet(current, current + 1)) {
                     try {
                         return createConnection();
-                    } catch (IOException e) {
+                    } catch (IOException | RuntimeException | Error e) {
                         openConnections.decrementAndGet();
                         throw e;
                     }
@@ -358,9 +376,11 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     private PooledConnection createConnection() throws IOException
     {
         CompletableFuture<NetSocket> future = new CompletableFuture<>();
-        netClient.connect(port, host, ar -> {
+        netClient.connect(port, host).onComplete(ar -> {
             if (ar.succeeded()) {
-                future.complete(ar.result());
+                if (!future.complete(ar.result())) {
+                    ar.result().close();
+                }
             } else {
                 future.completeExceptionally(ar.cause());
             }
@@ -370,6 +390,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         try {
             socket = future.get(connectTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
+            cancelConnection(future);
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while connecting", e);
         } catch (ExecutionException e) {
@@ -379,7 +400,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
             }
             throw new IOException("Failed to open connection", cause);
         } catch (TimeoutException e) {
-            future.cancel(true);
+            cancelConnection(future);
             throw new IOException("Connection timed out", e);
         }
 
@@ -399,6 +420,15 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
             openConnections.decrementAndGet();
         });
         return connection;
+    }
+
+    private static void cancelConnection(CompletableFuture<NetSocket> future)
+    {
+        // A connection may win the race with get() timing out or being interrupted.
+        // Close that socket too, instead of leaving it outside the pool.
+        if (!future.cancel(false)) {
+            future.thenAccept(NetSocket::close);
+        }
     }
 
     private void release(PooledConnection connection)
@@ -422,7 +452,10 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         if (connection == null) {
             return;
         }
-        connection.clearInFlight();
+        Promise<?> pending = connection.clearInFlight();
+        if (pending != null) {
+            pending.tryFail(new IOException("Connection discarded"));
+        }
         pool.remove(connection);
         allConnections.remove(connection);
         if (!connection.closed) {
@@ -458,18 +491,17 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         });
         socket.exceptionHandler(promise::tryFail);
         socket.resume();
-        socket.write(request, ar -> {
+        socket.write(request).onComplete(ar -> {
             if (ar.failed()) {
                 promise.tryFail(ar.cause());
             }
         });
-        promise.future().onComplete(ar -> {
+        return promise.future().andThen(ar -> {
             connection.clear(promise);
             socket.handler(null);
             socket.exceptionHandler(null);
             parser.reset();
-        });
-        return promise.future().toCompletionStage().toCompletableFuture();
+        }).toCompletionStage().toCompletableFuture();
     }
 
     private long expiryMillis(Duration ttl)
@@ -477,7 +509,11 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         if (ttl == null || ttl.isZero() || ttl.isNegative()) {
             return 0L;
         }
-        return System.currentTimeMillis() + ttl.toMillis();
+        try {
+            return Math.addExact(System.currentTimeMillis(), ttl.toMillis());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     // ==================== Metrics API ====================
@@ -549,7 +585,13 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         }
         requestExecutor.shutdown();
         try {
-            netClient.close().toCompletionStage().toCompletableFuture().join();
+            var closing = netClient.close();
+            if (Context.isOnEventLoopThread()) {
+                closing.onFailure(error -> LOG.debugf(error,
+                        "Failed to close net client for remote node %s at %s:%d", id, host, port));
+            } else {
+                closing.toCompletionStage().toCompletableFuture().join();
+            }
         } catch (Exception e) {
             if (LOG.isDebugEnabled()) {
                 LOG.debugf(e, "Failed to close net client for remote node %s at %s:%d", id, host, port);
@@ -699,6 +741,12 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
 
         private State state = State.STATUS;
         private int valueLength;
+        private final int maxValueLength;
+
+        private GetResponseParser(int maxValueLength)
+        {
+            this.maxValueLength = maxValueLength;
+        }
 
         @Override
         protected void parse() throws IOException
@@ -725,9 +773,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
                             return;
                         }
                         valueLength = reader.readInt();
-                        if (valueLength < 0) {
-                            throw new IOException("negative value length");
-                        }
+                        ReplicationLimits.requireLength(valueLength, maxValueLength);
                         state = State.VALUE;
                     }
                     case VALUE -> {

@@ -10,7 +10,8 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Set;
 
-@Startup
+// Validate before the default-priority startup observers bind listeners or start timers.
+@Startup(1)
 @ApplicationScoped
 public class AgentConfigValidator {
 
@@ -28,6 +29,12 @@ public class AgentConfigValidator {
         requirePositive("agent.listen.write-queue-max-bytes", config.listen().writeQueueMaxBytes());
 
         requirePort("agent.upstream.port", config.upstream().port());
+        if (config.discovery().enabled()) {
+            if (config.discovery().dns().isBlank()) {
+                throw new IllegalArgumentException("agent.discovery.dns must not be blank when discovery is enabled");
+            }
+            requirePositiveDuration("agent.discovery.interval", config.discovery().interval());
+        }
         requirePositiveDuration("agent.health.interval", config.health().interval());
         requirePositiveDuration("agent.health.connect-timeout", config.health().connectTimeout());
         requirePositive("agent.health.healthy-threshold", config.health().healthyThreshold());

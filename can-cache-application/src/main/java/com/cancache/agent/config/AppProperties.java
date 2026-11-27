@@ -69,6 +69,7 @@ public interface AppProperties
         Replication replication();
         Coordination coordination();
         ReadRepair readRepair();
+        HintedHandoff hintedHandoff();
     }
 
     interface Discovery {
@@ -148,6 +149,26 @@ public interface AppProperties
 
         @WithDefault("0")
         int remoteNodeRequestQueueCapacity();
+    }
+
+    interface HintedHandoff {
+        @WithDefault("10000")
+        int maxHintsPerNode();
+
+        @WithDefault("100000")
+        int maxHints();
+
+        @WithDefault("16777216")
+        long maxBytesPerNode();
+
+        @WithDefault("67108864")
+        long maxBytes();
+
+        @WithDefault("256")
+        int maxNodes();
+
+        @WithDefault("PT1H")
+        java.time.Duration maxAge();
     }
 
     interface ReadRepair

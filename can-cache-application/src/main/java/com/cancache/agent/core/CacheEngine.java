@@ -5,7 +5,6 @@ import com.cancache.agent.constants.NodeProtocol;
 import com.cancache.agent.core.model.CacheValue;
 import com.cancache.agent.core.model.CasDecision;
 import com.cancache.agent.core.model.CasResult;
-import com.cancache.agent.core.model.ExpiringKey;
 import com.cancache.agent.metric.Counter;
 import com.cancache.agent.metric.MetricsRegistry;
 import com.cancache.agent.metric.Timer;
@@ -18,7 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.DelayQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Anahtar-değer çiftlerini segmentlere bölerek depolayan önbellek motorudur.
@@ -55,7 +54,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     // Çekirdek Veri Yapıları
     // ========================================
     private final CacheSegment<K>[] segments;
-    private final DelayQueue<ExpiringKey> expirationQueue;
 
     // ========================================
     // Bağımlılıklar
@@ -79,6 +77,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     // ========================================
     private final CopyOnWriteArrayList<RemovalListener<K>> removalListeners;
     private volatile long cleanerTimerId = -1L;
+    private final AtomicBoolean cleanerInFlight = new AtomicBoolean();
 
     // ========================================
     // Constructor (Private - Builder kullanılmalı)
@@ -87,7 +86,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     @SuppressWarnings("unchecked")
     private CacheEngine(Builder<K, V> builder) {
         // Yapılandırma
-        this.segmentCount = builder.segments;
+        this.segmentCount = Math.min(builder.segments, builder.maxCapacity);
         this.cleanerPollMillis = builder.cleanerPollMillis;
         this.keyCodec = builder.keyCodec;
         this.valueCodec = builder.valueCodec;
@@ -98,7 +97,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         this.eventBroker = builder.broker;
 
         // Veri yapıları
-        this.expirationQueue = new DelayQueue<>();
         this.removalListeners = new CopyOnWriteArrayList<>();
 
         // Segmentleri oluştur
@@ -119,11 +117,13 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     @SuppressWarnings("unchecked")
     private CacheSegment<K>[] createSegments(Builder<K, V> builder) {
         CacheSegment<K>[] result = new CacheSegment[segmentCount];
-        int capacityPerSegment = Math.max(1, builder.maxCapacity / segmentCount);
+        int capacityPerSegment = builder.maxCapacity / segmentCount;
+        int remainingCapacity = builder.maxCapacity % segmentCount;
 
         for (int i = 0; i < segmentCount; i++) {
-            EvictionPolicy<K> evictionPolicy = builder.evictionPolicy.create(capacityPerSegment);
-            result[i] = new CacheSegment<>(capacityPerSegment, evictionPolicy, this::onKeyRemoved);
+            int capacity = capacityPerSegment + (i < remainingCapacity ? 1 : 0);
+            EvictionPolicy<K> evictionPolicy = builder.evictionPolicy.create(capacity);
+            result[i] = new CacheSegment<>(capacity, evictionPolicy, this::onKeyRemoved);
         }
         return result;
     }
@@ -275,7 +275,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
                     existing == null || existing.expired(System.currentTimeMillis())
                             ? null : valueCodec.decode(existing.value())));
             if (stored) {
-                if (expireAt > NO_EXPIRATION) expirationQueue.offer(new ExpiringKey(key, index, expireAt));
                 publishEvent("keyspace:set", key);
             }
             return stored;
@@ -307,11 +306,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             boolean stored = segments[segmentIndex].put(key, cacheValue);
             if (!stored) {
                 return false;
-            }
-
-            // TTL varsa expiration queue'ya ekle
-            if (expireAt > NO_EXPIRATION) {
-                expirationQueue.offer(new ExpiringKey(key, segmentIndex, expireAt));
             }
 
             // Event yayınla
@@ -398,7 +392,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         for (CacheSegment<K> segment : segments) {
             segment.clear();
         }
-        expirationQueue.clear();
     }
 
     /**
@@ -408,6 +401,15 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         int total = 0;
         for (CacheSegment<K> segment : segments) {
             total += segment.size();
+        }
+        return total;
+    }
+
+    /** Number of currently indexed deadlines; at most one per retained expiring key. */
+    public int expirationEntryCount() {
+        int total = 0;
+        for (CacheSegment<K> segment : segments) {
+            total += segment.expirationEntryCount();
         }
         return total;
     }
@@ -432,7 +434,6 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         long startTime = System.nanoTime();
         try {
             CacheSegment<K> segment = getSegment(key);
-            int segmentIndex = getSegmentIndex(key);
             long now = System.currentTimeMillis();
 
             CasResult result = segment.compareAndSwap(key, existing -> {
@@ -465,20 +466,13 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             });
 
             if (result.success()) {
-                handleSuccessfulCas(key, segmentIndex, result.newValue());
+                publishEvent("keyspace:set", key);
             }
 
             return result.success();
         } finally {
             recordTiming(setTimer, startTime);
         }
-    }
-
-    private void handleSuccessfulCas(K key, int segmentIndex, CacheValue newValue) {
-        if (newValue != null && newValue.expireAtMillis() > NO_EXPIRATION) {
-            expirationQueue.offer(new ExpiringKey(key, segmentIndex, newValue.expireAtMillis()));
-        }
-        publishEvent("keyspace:set", key);
     }
 
     // ========================================
@@ -584,9 +578,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         }
 
         // Değeri zorla yaz (eviction'ı atla)
-        if (segment.putForce(key, new CacheValue(value, expireAt)) && expireAt > NO_EXPIRATION) {
-            expirationQueue.offer(new ExpiringKey(key, segmentIndex, expireAt));
-        }
+        segment.putForce(key, new CacheValue(value, expireAt));
     }
 
     private void replayDelete(K key) {
@@ -598,32 +590,29 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     // ========================================
 
     private void startExpirationCleaner() {
-        cleanerTimerId = vertx.setPeriodic(cleanerPollMillis, _ ->
+        cleanerTimerId = vertx.setPeriodic(cleanerPollMillis, _ -> {
+            if (!cleanerInFlight.compareAndSet(false, true)) return;
+            try {
                 vertx.executeBlocking(() -> {
                     processExpiredKeys();
                     return null;
-                })
-        );
+                }).onComplete(ignored -> cleanerInFlight.set(false));
+            } catch (RuntimeException failure) {
+                cleanerInFlight.set(false);
+                throw failure;
+            }
+        });
     }
 
     private void processExpiredKeys() {
         try {
-            ExpiringKey expiredKey;
-            while ((expiredKey = expirationQueue.poll()) != null) {
-                evictExpiredKey(expiredKey);
+            long now = System.currentTimeMillis();
+            for (CacheSegment<K> segment : segments) {
+                int expired = segment.expireEntries(now);
+                if (evictionCounter != null && expired > 0) evictionCounter.add(expired);
             }
         } catch (Exception e) {
             // Temizleyici hatası loglansın ama devam etsin
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private void evictExpiredKey(ExpiringKey expiredKey) {
-        CacheSegment<K> segment = segments[expiredKey.segmentIndex()];
-        K key = (K) expiredKey.key();
-
-        if (segment.removeIfMatches(key, expiredKey.expireAtMillis())) {
-            incrementCounter(evictionCounter);
         }
     }
 
@@ -644,10 +633,11 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             return NO_EXPIRATION;
         }
 
-        long expireAt = now + ttl.toMillis();
-
-        // Overflow koruması
-        return (expireAt <= 0L) ? Long.MAX_VALUE : expireAt;
+        try {
+            return Math.addExact(now, ttl.toMillis());
+        } catch (ArithmeticException overflow) {
+            return Long.MAX_VALUE;
+        }
     }
 
     private void onKeyRemoved(K key) {

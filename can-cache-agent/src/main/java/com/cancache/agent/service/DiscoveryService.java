@@ -1,7 +1,6 @@
 package com.cancache.agent.service;
 
 import com.cancache.agent.config.AgentConfig;
-import com.cancache.agent.config.AgentConfigValidator;
 import io.quarkus.runtime.Startup;
 import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
@@ -30,9 +29,6 @@ public class DiscoveryService {
 
     @Inject
     AgentConfig config;
-
-    @Inject
-    AgentConfigValidator configValidator;
 
     @Inject
     UpstreamRegistry registry;
@@ -66,11 +62,16 @@ public class DiscoveryService {
     void stop() {
         if (timerId != -1) {
             vertx.cancelTimer(timerId);
+            timerId = -1;
         }
         synchronized (this) {
             refreshGeneration++;
             resolver = null;
             refreshInFlight = null;
+        }
+        if (dnsClient != null) {
+            dnsClient.close();
+            dnsClient = null;
         }
     }
 

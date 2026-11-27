@@ -295,19 +295,24 @@ lock bırak
 
 Bu global lock'tan daha iyidir çünkü farklı segmentler paralel çalışabilir.
 
-### 5.4. DelayQueue
+### 5.4. İndeksli expiration heap'i
 
-`DelayQueue`, içinde zamanı gelmemiş elemanları saklar. Elemanın gecikme süresi bittiğinde `poll()` ile alınabilir.
-
-Bu projede TTL temizliği için kullanılır:
+Her `CacheSegment`, TTL'li anahtarlar için bir `ExpirationIndex` tutar. Min-heap en erken
+deadline'ı başta tutarken key indeksi mevcut kaydın yerini bulur. Aynı key tekrar yazıldığında
+bir kayıt daha eklemek yerine deadline güncellenir; anahtar başına en fazla bir kayıt vardır.
 
 ```text
-key set edildi
-expireAt hesaplandı
-ExpiringKey DelayQueue'ya eklendi
-cleaner periyodik olarak süresi gelenleri poll etti
-segmentten removeIfMatches ile sildi
+segment kilidi alındı
+değer ve expireAt map'e yazıldı
+TTL varsa key'in indeks kaydı eklendi veya güncellendi
+TTL yoksa önceki indeks kaydı kaldırıldı
+kilit bırakıldı
+cleaner segmentin en erken deadline'ını kontrol etti
+süresi gelen key, map ve indeksten aynı kilit altında silindi
 ```
+
+Deadline güncelleme ve amortize silme O(log n)'dir. Silme, eviction ve clear da indeksi
+güncellediği için metadata geçmiş yazma sayısıyla değil, tutulan TTL'li anahtar sayısıyla büyür.
 
 ### 5.5. AtomicInteger ve AtomicLong
 
@@ -382,7 +387,7 @@ set(key, value, ttl)
   value'u codec ile byte[] yap
   CacheValue oluştur
   segment.put(key, cacheValue)
-  TTL varsa DelayQueue'ya ExpiringKey ekle
+    map ve TTL indeksini aynı segment kilidi altında güncelle
   keyspace:set event yayınla
 ```
 
@@ -393,14 +398,14 @@ get(key)
   segment bul
   cacheValue = segment.get(key)
   null ise miss
-  expired ise delete + miss
+  expired ise removeIfMatches(key, expireAt) + miss
   değilse hit + decode value
 ```
 
 Burada iki expiration mekanizması birlikte çalışır:
 
 1. Lazy expiration: get sırasında süresi dolmuşsa silinir.
-2. Active expiration: background cleaner DelayQueue üzerinden siler.
+2. Active expiration: background cleaner segmentlerin expiration indeksinden süresi gelenleri siler.
 
 Bu ikili yaklaşım iyi bir pratiktir. Sadece background cleaner'a güvenilirse expired key bir süre map'te kalabilir. Sadece lazy expiration kullanılırsa hiç okunmayan expired key bellekte kalır.
 
@@ -409,7 +414,7 @@ Bu ikili yaklaşım iyi bir pratiktir. Sadece background cleaner'a güvenilirse 
 ```text
 delete(key)
   segment bul
-  map'ten sil
+  map ve varsa TTL indeksinden aynı kilit altında sil
   varsa keyspace:del event yayınla
 ```
 
@@ -471,20 +476,26 @@ Dezavantaj:
 Background cleaner periyodik çalışır:
 
 ```text
-while DelayQueue.poll() entry döndürüyorsa:
-  segment.removeIfMatches(key, expireAt)
+her segment için, segment kilidi altında:
+  while en erken deadline <= now:
+    key'in deadline kaydını indeksten kaldır
+    key'i map'ten kaldır
+    removal bildirimi yap
 ```
 
-`removeIfMatches` önemlidir. Çünkü aynı key daha sonra yeni TTL ile tekrar yazılmış olabilir. Eski `ExpiringKey` kuyruğa kalmışsa yanlışlıkla yeni değeri silmemelidir.
+Yazma ve expiration aynı segment kilidini kullanır. TTL yenilenince mevcut indeks kaydı
+güncellenir; eski deadline sonraki değeri silebilecek ayrı bir kayıt olarak kalmaz.
+Lazy expiration yolunda ise `get` ile alınmış snapshot için `removeIfMatches` kontrolü korunur;
+bu kontrol arada daha yeni deadline ile yazılmış değerin silinmesini önler.
 
 Örnek:
 
 ```text
 t=0   set user:1 ttl=10s -> expireAt=10
 t=5   set user:1 ttl=100s -> expireAt=105
-t=10  eski ExpiringKey gelir
-      removeIfMatches(user:1, 10) başarısız olur
-      yeni değer korunur
+t=5   aynı indeks kaydı 10'dan 105'e güncellenir
+t=10  cleaner 105 deadline'ını görür; yeni değer korunur
+t=105 map ve indeks kaydı birlikte kaldırılır
 ```
 
 ### 7.4. TTL overflow koruması
@@ -1826,7 +1837,7 @@ Bu projeyi öğrenmek için şu sırayı izle:
 ### Gün 1: Local cache
 
 1. `CacheValue`
-2. `ExpiringKey`
+2. `ExpirationIndex`
 3. `CacheSegment`
 4. `LruEvictionPolicy`
 5. `CacheEngine#set/get/delete`

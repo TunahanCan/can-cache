@@ -1,7 +1,6 @@
 package com.cancache.agent.service;
 
 import com.cancache.agent.config.AgentConfig;
-import com.cancache.agent.config.AgentConfigValidator;
 import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.NodeStats;
 import io.quarkus.runtime.Startup;
@@ -41,9 +40,6 @@ public class RegistrationService {
 
     @Inject
     AgentConfig config;
-
-    @Inject
-    AgentConfigValidator configValidator;
 
     @Inject
     UpstreamRegistry registry;

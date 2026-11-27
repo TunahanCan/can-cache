@@ -119,6 +119,7 @@ start_process() {
   marker="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
   pid="$(python3 - "${LOG_DIR}/${name}.log" \
     "${JAVA_BIN}" -Xms64m -Xmx256m -XX:ActiveProcessorCount=2 \
+    --enable-native-access=ALL-UNNAMED \
     --add-opens=java.base/java.lang=ALL-UNNAMED \
     --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
     "-Dcan-cache.local-instance=${marker}" \

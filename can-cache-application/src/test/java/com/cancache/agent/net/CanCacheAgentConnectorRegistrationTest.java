@@ -321,6 +321,11 @@ class CanCacheAgentConnectorRegistrationTest {
             public AppProperties.ReadRepair readRepair() {
                 return null;
             }
+
+            @Override
+            public AppProperties.HintedHandoff hintedHandoff() {
+                return null;
+            }
         };
 
         return new AppProperties() {

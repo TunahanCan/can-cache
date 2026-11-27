@@ -24,6 +24,9 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Diğer düğümlerden gelen replikasyon komutlarını kabul ederek {@link CacheEngine}
@@ -41,12 +44,15 @@ public class ReplicationServer implements AutoCloseable
 
     private final CacheEngine<String, String> engine;
     private final AppProperties.Replication config;
+    private final AppProperties.Cancache cancacheConfig;
     private final ClusterState clusterState;
     private final WorkerExecutor workerExecutor;
     private final Vertx vertx;
 
     private volatile boolean running;
     private NetServer netServer;
+    private int maxValueBytes;
+    private long streamWriteTimeoutMillis;
     private final Set<ReplicationConnection> connections = ConcurrentHashMap.newKeySet();
 
     @Inject
@@ -59,6 +65,7 @@ public class ReplicationServer implements AutoCloseable
         this.engine = engine;
         this.clusterState = clusterState;
         this.config = properties.cluster().replication();
+        this.cancacheConfig = properties.cancache();
         this.workerExecutor = workerExecutor;
         this.vertx = vertx;
     }
@@ -66,6 +73,10 @@ public class ReplicationServer implements AutoCloseable
     @PostConstruct
     void start()
     {
+        maxValueBytes = ReplicationLimits.maxValueBytes(cancacheConfig.maxItemSizeBytes());
+        // Bound stalled snapshot writes using the replication connection timeout,
+        // with the same five-second minimum as the blocking replication client.
+        streamWriteTimeoutMillis = Math.max(5_000L, Math.min(60_000L, 2L * config.connectTimeoutMillis()));
         NetServerOptions options = new NetServerOptions()
                 .setHost(config.bindHost())
                 .setPort(config.port())
@@ -190,15 +201,22 @@ public class ReplicationServer implements AutoCloseable
         private void executeCommand(CommandAction action)
         {
             processing = true;
+            socket.pause();
             workerExecutor.executeBlocking(action::execute, false).onComplete(ar -> {
-                processing = false;
                 if (closed) {
                     return;
                 }
                 if (ar.succeeded()) {
                     Buffer response = ar.result();
                     if (response != null && response.length() > 0) {
-                        socket.write(response);
+                        socket.write(response).onComplete(written -> {
+                            if (written.failed()) {
+                                close();
+                            } else {
+                                continueReading();
+                            }
+                        });
+                        return;
                     }
                 } else {
                     if (LOG.isDebugEnabled()) {
@@ -207,8 +225,20 @@ public class ReplicationServer implements AutoCloseable
                     close();
                     return;
                 }
-                processBuffer();
+                continueReading();
             });
+        }
+
+        private void continueReading()
+        {
+            processing = false;
+            if (closed) {
+                return;
+            }
+            processBuffer();
+            if (!closed && !processing) {
+                socket.resume();
+            }
         }
 
         private CommandDecoder decoderFor(byte command)
@@ -260,11 +290,9 @@ public class ReplicationServer implements AutoCloseable
 
         private abstract static class BaseCommandDecoder implements CommandDecoder
         {
-            protected void ensureLength(int length) throws IOException
+            protected void ensureLength(int length, int maximum) throws IOException
             {
-                if (length < 0) {
-                    throw new IOException("negative length in replication command");
-                }
+                ReplicationLimits.requireLength(length, maximum);
             }
         }
 
@@ -297,8 +325,8 @@ public class ReplicationServer implements AutoCloseable
                             keyLength = reader.readInt();
                             valueLength = reader.readInt();
                             expireAt = reader.readLong();
-                            ensureLength(keyLength);
-                            ensureLength(valueLength);
+                            ensureLength(keyLength, ReplicationLimits.MAX_KEY_BYTES);
+                            ensureLength(valueLength, maxValueBytes);
                             stage = Stage.KEY;
                         }
                         case KEY -> {
@@ -347,10 +375,13 @@ public class ReplicationServer implements AutoCloseable
                             valueLength = reader.readInt();
                             expectedLength = reader.readInt();
                             expireAt = reader.readLong();
-                            ensureLength(keyLength);
-                            ensureLength(valueLength);
+                            ensureLength(keyLength, ReplicationLimits.MAX_KEY_BYTES);
+                            ensureLength(valueLength, maxValueBytes);
                             if (expectedLength < -1) {
                                 throw new IOException("invalid expected value length in replication command");
+                            }
+                            if (expectedLength >= 0) {
+                                ensureLength(expectedLength, maxValueBytes);
                             }
                             stage = Stage.KEY;
                         }
@@ -400,7 +431,7 @@ public class ReplicationServer implements AutoCloseable
                                 return null;
                             }
                             keyLength = reader.readInt();
-                            ensureLength(keyLength);
+                            ensureLength(keyLength, ReplicationLimits.MAX_KEY_BYTES);
                             stage = Stage.KEY;
                         }
                         case KEY -> {
@@ -433,7 +464,7 @@ public class ReplicationServer implements AutoCloseable
                                 return null;
                             }
                             keyLength = reader.readInt();
-                            ensureLength(keyLength);
+                            ensureLength(keyLength, ReplicationLimits.MAX_KEY_BYTES);
                             stage = Stage.KEY;
                         }
                         case KEY -> {
@@ -482,8 +513,8 @@ public class ReplicationServer implements AutoCloseable
                             valueLength = reader.readInt();
                             expireAt = reader.readLong();
                             expectedCas = reader.readLong();
-                            ensureLength(keyLength);
-                            ensureLength(valueLength);
+                            ensureLength(keyLength, ReplicationLimits.MAX_KEY_BYTES);
+                            ensureLength(valueLength, maxValueBytes);
                             stage = Stage.KEY;
                         }
                         case KEY -> {
@@ -524,7 +555,7 @@ public class ReplicationServer implements AutoCloseable
                                 return null;
                             }
                             idLength = reader.readInt();
-                            ensureLength(idLength);
+                            ensureLength(idLength, ReplicationLimits.MAX_KEY_BYTES);
                             stage = Stage.ID;
                         }
                         case ID -> {
@@ -678,11 +709,18 @@ public class ReplicationServer implements AutoCloseable
                         chunk.appendLong(expireAt);
                         chunk.appendBytes(keyBytes);
                         chunk.appendBytes(value);
-                        socket.write(chunk);
+                        // This callback runs on a worker after the segment lock
+                        // has been released. Flush one frame before producing
+                        // another so a slow peer cannot queue the whole cache.
+                        socket.write(chunk).toCompletionStage().toCompletableFuture()
+                                .get(streamWriteTimeoutMillis, TimeUnit.MILLISECONDS);
                     }
-                    catch (Exception e) {
-                        IOException io = new IOException(e);
-                        throw new StreamWriteException(io);
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new StreamWriteException(new IOException("Replication stream interrupted", e));
+                    }
+                    catch (ExecutionException | TimeoutException e) {
+                        throw new StreamWriteException(new IOException("Replication stream write failed", e));
                     }
                 });
             } catch (StreamWriteException e) {

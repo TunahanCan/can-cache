@@ -12,7 +12,9 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Proxy;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
@@ -20,6 +22,122 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CanCachedServerConsistencyTest {
+    @Test
+    void handoffOverloadReturnsProtocolErrorsAndPreservesPipelineAndNoreply() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            Node<String, String> offline = new Node<>() {
+                public String id() { return "offline"; }
+                public String get(String key) { return null; }
+                public boolean set(String key, String value, Duration ttl) { throw new IllegalStateException("offline"); }
+                public boolean delete(String key) { throw new IllegalStateException("offline"); }
+                public boolean compareAndSwap(String key, String value, long cas, Duration ttl) {
+                    throw new IllegalStateException("offline");
+                }
+                public void clear() { throw new IllegalStateException("offline"); }
+            };
+            // Keep the reachable node primary so conditional mutations commit
+            // there before encountering the full handoff for the offline replica.
+            var ring = new ConsistentHashRing<Node<String, String>>(
+                    bytes -> new String(bytes, StandardCharsets.UTF_8).startsWith("offline") ? 200 : 100, 1);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            ring.addNode(offline, offline.id().getBytes(StandardCharsets.UTF_8));
+            var handoff = new HintedHandoffService(null, new HintedHandoffService.Settings(
+                    1, 1, 4096, 4096, 1, Duration.ofHours(1)));
+            handoff.recordSet(offline.id(), "previously-accepted", "retained", null);
+            try (var cluster = new ClusterClient(ring, 2, StringCodec.UTF8, handoff);
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    String error = "SERVER_ERROR hinted handoff capacity exceeded";
+                    assertEquals(error, client.line("set key 0 0 1\r\n1\r\n"
+                            + "incr key 1\r\ndecr key 1\r\ntouch key 60\r\ndelete key\r\n"
+                            + "set silent 0 0 1 noreply\r\nx\r\ndelete silent noreply\r\nversion\r\nquit\r\n"));
+                    for (int i = 0; i < 4; i++) assertEquals(error, client.input.readLine());
+                    assertTrue(client.input.readLine().startsWith("VERSION "));
+                    assertNull(client.input.readLine());
+                    assertEquals(1, handoff.pendingFor(offline.id()));
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
+    void maximumLengthCommandAcceptsAFragmentedCrlf() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    String command = "version" + " ".repeat(65_536 - "version".length());
+                    client.socket.getOutputStream().write((command + "\r").getBytes(StandardCharsets.US_ASCII));
+                    client.socket.setSoTimeout(250);
+                    assertThrows(SocketTimeoutException.class, client.input::readLine,
+                            "A trailing CR at the byte limit must wait for LF without rejecting the command");
+                    client.socket.setSoTimeout(5_000);
+                    assertTrue(client.line("\nquit\r\n").startsWith("VERSION "));
+                    assertNull(client.input.readLine());
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
+    void unterminatedOversizedCommandIsRejectedBeforeBufferingMoreInput() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    assertEquals("CLIENT_ERROR command line too long", client.line("x".repeat(65_537)));
+                    assertNull(client.input.readLine());
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
+    void largePipelinedResponsesReachASlowReaderInOrderBeforeQuit() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    client.socket.setReceiveBufferSize(64 * 1024);
+                    String value = "0123456789abcdef".repeat(16 * 1024);
+                    assertEquals("STORED", client.line("set large 0 0 " + value.length() + "\r\n" + value + "\r\n"));
+                    assertEquals("VALUE large 0 " + value.length(),
+                            client.line("get large\r\nget large\r\nget large\r\nquit\r\n"));
+                    for (int response = 0; response < 3; response++) {
+                        if (response > 0) {
+                            assertEquals("VALUE large 0 " + value.length(), client.input.readLine());
+                        }
+                        assertEquals(value, client.input.readLine());
+                        assertEquals("END", client.input.readLine());
+                    }
+                    assertNull(client.input.readLine());
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
     @Test
     void emptyValueArithmeticKeepsPipelinedConnectionUsableAndHonorsNoreply() throws Exception {
         Vertx vertx = Vertx.vertx();
@@ -73,7 +191,7 @@ class CanCachedServerConsistencyTest {
 
     private static AppProperties config() {
         return proxy(AppProperties.class, Map.of(
-                "network", proxy(AppProperties.Network.class, Map.of("host", "127.0.0.1", "port", 0, "backlog", 128)),
+                "network", proxy(AppProperties.Network.class, Map.of("host", "127.0.0.1", "port", 0, "backlog", 128, "workerThreads", 4)),
                 "cancache", proxy(AppProperties.Cancache.class, Map.of("maxItemSizeBytes", 1048576, "maxCasRetries", 16)),
                 "cluster", proxy(AppProperties.Cluster.class, Map.of(
                         "discovery", proxy(AppProperties.Discovery.class, Map.of("nodeId", Optional.of("test-node"))),

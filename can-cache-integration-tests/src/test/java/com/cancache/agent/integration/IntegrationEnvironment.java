@@ -1,7 +1,7 @@
 package com.cancache.agent.integration;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.net.URI;
@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
 final class IntegrationEnvironment {
     static final Duration EVENTUAL_TIMEOUT = Duration.ofSeconds(integer("CAN_CACHE_WAIT_TIMEOUT_SECONDS", 60, 1, 600));
     static final Duration IO_TIMEOUT = Duration.ofSeconds(5);
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(IO_TIMEOUT).build();
     private static final CacheEndpoint AGENT = new CacheEndpoint(env("CAN_CACHE_HOST", "127.0.0.1"),
             integer("CAN_CACHE_PORT", 11211, 1, 65535));
@@ -101,7 +101,7 @@ final class IntegrationEnvironment {
         assertTrue(status.path("instances").isArray(), status.toString());
         Map<String, JsonNode> result = new LinkedHashMap<>();
         status.path("instances").forEach(node -> {
-            String address = node.path("address").asText();
+            String address = node.path("address").asString();
             assertFalse(address.isBlank(), node.toString());
             assertNull(result.put(address, node), "Duplicate instance: " + address);
         });
@@ -115,7 +115,7 @@ final class IntegrationEnvironment {
         assertTrue(status.path("registrationListening").asBoolean(), status.toString());
         Map<String, JsonNode> actual = instances(status);
         assertEquals(NODES.stream().map(Node::address).collect(java.util.stream.Collectors.toSet()), actual.keySet());
-        actual.forEach((address, node) -> assertEquals("UP", node.path("state").asText(), address));
+        actual.forEach((address, node) -> assertEquals("UP", node.path("state").asString(), address));
     }
 
     static void await(String description, CheckedAssertion assertion) throws Exception {

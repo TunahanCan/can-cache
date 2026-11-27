@@ -1,5 +1,8 @@
 # Agent ve application kod incelemesi
 
+Quarkus 4 geçişinin daha geniş incelemesi ve güncel doğrulama sonuçları
+[QUARKUS4_REVIEW.md](QUARKUS4_REVIEW.md) dosyasındadır. Aşağıdaki bölüm önceki incelemenin kaydıdır.
+
 Bu inceleme agent seçimi/kayıt süresi, cache text protokolü ve agent web panelinin genişletilebilirliğini
 kapsar. Aşağıdaki bulgular bu değişiklikte düzeltildi; bütün dağıtık sistemin eksiksiz denetimi değildir.
 

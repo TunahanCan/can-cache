@@ -1,12 +1,15 @@
 package com.cancache.agent.cluster;
 
 import com.cancache.agent.codec.StringCodec;
+import com.cancache.agent.cluster.handoff.HandoffRejectedException;
 import com.cancache.agent.core.StoredValueCodec;
 import com.cancache.agent.metric.MetricsRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -104,6 +107,64 @@ class ClusterClientTest
             assertEquals(1, handoff.pendingFor(leader.id()), "Hinted handoff should queue a message for the failed leader");
             assertEquals(1, handoff.pendingFor(replica1.id()), "Hinted handoff should queue a message for the failed replica1");
             assertEquals(1, handoff.pendingFor(replica2.id()), "Hinted handoff should queue a message for the failed replica2");
+        }
+    }
+
+    @Nested
+    class HandoffAdmission
+    {
+        private void fillHandoff(String nodeId)
+        {
+            client.close();
+            handoff = new HintedHandoffService(metrics, new HintedHandoffService.Settings(
+                    1, 3, 1_048_576, 3_145_728, 3, Duration.ofHours(1)));
+            handoff.recordSet(nodeId, "already-accepted", "retained", null);
+            client = new ClusterClient(ring, 3, StringCodec.UTF8, handoff);
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void fullHandoffRejectsOnceEvenWhenOtherReplicasReachQuorum(boolean throwsOnWrite)
+        {
+            fillHandoff(leader.id());
+            if (throwsOnWrite) leader.throwNextSet();
+            else leader.failNextSet();
+
+            assertThrows(HandoffRejectedException.class, () -> client.set("clientKey", "value", null));
+            assertEquals("value", ReplicaRecord.liveValue(replica1.storedValue()));
+            assertEquals("value", ReplicaRecord.liveValue(replica2.storedValue()));
+            assertEquals(1, handoff.pendingFor(leader.id()));
+            assertEquals(1, metrics.counter("hinted_handoff_rejected_total").get(),
+                    "A rejected admission must not be caught and enqueued twice");
+            handoff.replay(leader.id(), leader);
+            assertEquals("retained", leader.storedValue(), "Previously accepted work must survive overload");
+        }
+
+        @Test
+        void conditionalCommitDoesNotHideHandoffFailure()
+        {
+            assertTrue(client.set("clientKey", encodedValue("old", 0, 1L, 0), null));
+            fillHandoff(replica1.id());
+            replica1.failNextSet();
+
+            assertThrows(HandoffRejectedException.class,
+                    () -> client.compareAndSwap("clientKey", "new", 1L, null));
+            assertEquals("new", ReplicaRecord.liveValue(leader.storedValue()));
+            assertEquals("new", ReplicaRecord.liveValue(replica2.storedValue()));
+            assertEquals(1, handoff.pendingFor(replica1.id()));
+        }
+
+        @Test
+        void deletionDoesNotAcknowledgeAnUnretainedTombstone()
+        {
+            assertTrue(client.set("clientKey", "value", null));
+            fillHandoff(replica1.id());
+            replica1.failNextSet();
+
+            assertThrows(HandoffRejectedException.class, () -> client.delete("clientKey"));
+            assertNull(ReplicaRecord.liveValue(leader.storedValue()));
+            assertNull(ReplicaRecord.liveValue(replica2.storedValue()));
+            assertEquals(1, handoff.pendingFor(replica1.id()));
         }
     }
 

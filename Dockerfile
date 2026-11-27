@@ -15,10 +15,10 @@ RUN chmod +x gradlew
 RUN ./gradlew --no-daemon :can-cache-application:quarkusGoOffline
 
 COPY can-cache-application/src can-cache-application/src
-RUN ./gradlew --no-daemon :can-cache-application:build -x test
+RUN ./gradlew --no-daemon :can-cache-application:quarkusBuild
 
 FROM eclipse-temurin:25-jre
 WORKDIR /opt/can-cache
 COPY --from=build /workspace/app/can-cache-application/build/quarkus-app ./quarkus-app
 EXPOSE 11211
-ENTRYPOINT ["java","-jar","/opt/can-cache/quarkus-app/quarkus-run.jar"]
+ENTRYPOINT ["java","--enable-native-access=ALL-UNNAMED","-jar","/opt/can-cache/quarkus-app/quarkus-run.jar"]

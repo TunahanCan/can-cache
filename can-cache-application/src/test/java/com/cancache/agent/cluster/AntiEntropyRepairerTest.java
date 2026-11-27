@@ -16,11 +16,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -195,27 +199,101 @@ class AntiEntropyRepairerTest
     }
 
     @Test
-    void shouldContinueWithUnfinishedKeysAfterTheRateLimitResets()
+    void shouldPaceEveryFastReplicaCheckAndFinishTheSweepInOneRun()
+    {
+        for (int i = 0; i < 8; i++) {
+            engine.set("paced-" + i, encodedValue("value-" + i, 0, 11L, 0L));
+        }
+        AtomicLong nanoTime = new AtomicLong();
+        List<Long> checkTimes = new ArrayList<>();
+        replica1.beforeGet = () -> checkTimes.add(nanoTime.get());
+        replica2.beforeGet = () -> checkTimes.add(nanoTime.get());
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 100, 1,
+                nanoTime::get, nanos -> nanoTime.addAndGet(nanos));
+
+        repairer.runOnce();
+
+        assertEquals(16, replica1.getCalls + replica2.getCalls);
+        assertEquals(8, replica1.values.size());
+        assertEquals(8, replica2.values.size());
+        assertEquals(16, metrics.counter("anti_entropy_repairs_total").get());
+        for (int i = 0; i < 16; i++) {
+            assertEquals(TimeUnit.SECONDS.toNanos(i), checkTimes.get(i));
+        }
+
+        // Healthy checks also consume the rate, including across scheduled runs.
+        repairer.runOnce();
+        assertEquals(32, checkTimes.size());
+        assertEquals(TimeUnit.SECONDS.toNanos(16), checkTimes.get(16));
+        assertEquals(TimeUnit.SECONDS.toNanos(31), checkTimes.getLast());
+        assertEquals(16, metrics.counter("anti_entropy_repairs_total").get());
+    }
+
+    @Test
+    void shouldPreserveTheWorkBudgetWhilePacingAndResumeUnfinishedReplicas()
     {
         List<String> keys = populateKeys();
         AtomicLong nanoTime = new AtomicLong();
-        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 100, 1, nanoTime::get);
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 3, 2,
+                nanoTime::get, nanos -> nanoTime.addAndGet(nanos));
 
-        for (int run = 0; run < keys.size(); run++) {
-            repairer.runOnce();
-            assertEquals((run + 1) * 2, replica1.getCalls + replica2.getCalls);
-            assertEquals(run + 1, replica1.values.size());
-            assertEquals(run + 1, replica2.values.size());
-
-            repairer.runOnce();
-            assertEquals((run + 1) * 2, replica1.getCalls + replica2.getCalls,
-                    "another run cannot bypass the repair rate");
-            nanoTime.addAndGet(TimeUnit.SECONDS.toNanos(1));
-        }
+        repairer.runOnce();
+        assertEquals(3, replica1.getCalls + replica2.getCalls);
+        assertEquals(TimeUnit.SECONDS.toNanos(1), nanoTime.get());
+        repairer.runOnce();
+        assertEquals(6, replica1.getCalls + replica2.getCalls);
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(2_500), nanoTime.get());
         for (String key : keys) {
             assertEquals(engine.get(key), replica1.values.get(key));
             assertEquals(engine.get(key), replica2.values.get(key));
         }
+    }
+
+    @Test
+    void shutdownInterruptionStopsPacingAndPreservesTheUnfinishedPosition() throws Exception
+    {
+        List<String> keys = populateKeys();
+        AtomicLong nanoTime = new AtomicLong();
+        AtomicBoolean interruptFirstWait = new AtomicBoolean(true);
+        AtomicBoolean preservedInterrupt = new AtomicBoolean();
+        repairer = new AntiEntropyRepairer(ring, local, engine, 3, metrics, 100, 1,
+                nanoTime::get, nanos -> {
+                    if (interruptFirstWait.getAndSet(false)) throw new InterruptedException("shutdown");
+                    nanoTime.addAndGet(nanos);
+                });
+        Thread worker = Thread.startVirtualThread(() -> {
+            repairer.runOnce();
+            preservedInterrupt.set(Thread.currentThread().isInterrupted());
+        });
+        worker.join(1_000);
+        assertFalse(worker.isAlive());
+        assertTrue(preservedInterrupt.get());
+        assertEquals(1, replica1.getCalls + replica2.getCalls);
+
+        repairer.runOnce();
+        assertEquals(6, replica1.getCalls + replica2.getCalls,
+                "the first completed replica must not be checked again before finishing the sweep");
+        for (String key : keys) {
+            assertEquals(engine.get(key), replica1.values.get(key));
+            assertEquals(engine.get(key), replica2.values.get(key));
+        }
+    }
+
+    @Test
+    void eventLoopCallersAreRejectedBeforeRepairCanBlock() throws Exception
+    {
+        populateKeys();
+        CompletableFuture<Throwable> result = new CompletableFuture<>();
+        vertx.runOnContext(ignored -> {
+            try {
+                repairer.runOnce();
+                result.complete(null);
+            } catch (Throwable failure) {
+                result.complete(failure);
+            }
+        });
+        assertInstanceOf(IllegalStateException.class, result.get(1, TimeUnit.SECONDS));
+        assertEquals(0, replica1.getCalls + replica2.getCalls);
     }
 
     @Test
@@ -294,6 +372,7 @@ class AntiEntropyRepairerTest
         private Duration lastTtl;
         private int getCalls;
         private Runnable beforeCompareAndSet;
+        private Runnable beforeGet;
         private String lastExpected;
 
         private FakeNode(String id)
@@ -327,6 +406,7 @@ class AntiEntropyRepairerTest
         @Override
         public String get(String key)
         {
+            if (beforeGet != null) beforeGet.run();
             getCalls++;
             return values.get(key);
         }

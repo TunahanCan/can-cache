@@ -1,6 +1,7 @@
 package com.cancache.agent.cluster;
 
 import com.cancache.agent.codec.Codec;
+import com.cancache.agent.cluster.handoff.HandoffRejectedException;
 import com.cancache.agent.core.StoredValueCodec;
 import com.cancache.agent.metric.Counter;
 import com.cancache.agent.metric.MetricsRegistry;
@@ -153,17 +154,32 @@ public final class ClusterClient implements AutoCloseable
     {
         int successes = 0;
         RuntimeException leaderFailure = null;
+        HandoffRejectedException handoffFailure = null;
         for (int i = 0; i < nodes.size(); i++) {
             Node<String, String> node = nodes.get(i);
             if (node == alreadyWritten) { successes++; continue; }
+            boolean applied = false;
             try {
-                if (node.apply(key, record, null)) successes++;
-                else hintedHandoffService.recordSet(node.id(), key, record, null);
+                applied = node.apply(key, record, null);
             } catch (RuntimeException e) {
-                hintedHandoffService.recordSet(node.id(), key, record, null);
                 if (i == 0) leaderFailure = e;
             }
+            if (applied) {
+                successes++;
+            } else {
+                // Admission failure is not a transport failure. Do not retry the
+                // enqueue or acknowledge a write whose handoff cannot be retained.
+                try {
+                    hintedHandoffService.recordSet(node.id(), key, record, null);
+                } catch (HandoffRejectedException e) {
+                    if (handoffFailure == null) handoffFailure = e;
+                    else handoffFailure.addSuppressed(e);
+                }
+            }
         }
+        // Reachable replicas are still attempted; an error can therefore mean a
+        // partial write, just as a quorum failure can. There is no rollback.
+        if (handoffFailure != null) throw handoffFailure;
         if (successes >= majority(nodes.size())) return true;
         if (leaderFailure != null) throw leaderFailure;
         return false;

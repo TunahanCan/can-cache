@@ -3,12 +3,12 @@ package com.cancache.agent.service;
 import com.cancache.agent.config.AgentConfig;
 import com.cancache.agent.model.InstanceMetadata;
 import com.cancache.agent.model.UpstreamState;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import io.quarkus.value.registry.ValueRegistry;
 import io.quarkus.runtime.configuration.DurationConverter;
 import io.quarkus.vertx.http.HttpServer;
 import io.smallrye.config.SmallRyeConfigBuilder;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.lang.reflect.Proxy;
 import java.time.Instant;
@@ -61,7 +61,7 @@ class AgentStatusResourceTest {
         assertNull(discovered.lastRegistration());
         assertNull(discovered.registrationExpiresAt());
 
-        String json = new ObjectMapper().findAndRegisterModules().writeValueAsString(status);
+        String json = JsonMapper.builder().findAndAddModules().build().writeValueAsString(status);
         assertFalse(json.contains("status-must-not-expose-this-token"));
         assertFalse(json.contains("registrationToken"));
     }

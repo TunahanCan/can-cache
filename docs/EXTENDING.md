@@ -93,6 +93,9 @@ JDK 25 ile iki modülün testleri ve CDI/paket doğrulaması:
 
 Node.js 22+ ile ek paket kurmadan panelin veri/yenileme testleri:
 
+Bu testler `./gradlew build` / `check` görevlerine de dahildir; tek başına
+`./gradlew :can-cache-agent:dashboardTest` ile çalıştırılabilir.
+
 ```bash
 node --experimental-default-type=module --test can-cache-agent/src/test/js/dashboard.test.mjs
 ```
@@ -104,6 +107,6 @@ node --experimental-default-type=module --test can-cache-agent/src/test/js/dashb
 ./local-setup.sh test
 ```
 
-Paneli `/agent/` adresinde masaüstü ve mobil genişliklerde kontrol edin: beş ekran, arama/filtre,
-instance detayları, tema, port kopyalama, JSON indirme, otomatik yenilemeyi durdurma ve API kesintisi
+Paneli `/agent/` adresinde masaüstü ve mobil genişliklerde kontrol edin: altı ekran, arama/filtre/sıralama,
+instance detayları, 2–4 node karşılaştırma, trafik yönü/aralığı, CSV/JSON indirme, tema, port kopyalama, otomatik yenilemeyi durdurma ve API kesintisi
 sonrası toparlanma. Trafik grafiği örnekleri açık sayfada birikir; boş grafiğe sahte veri eklemeyin.

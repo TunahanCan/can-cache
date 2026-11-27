@@ -1,6 +1,7 @@
 package com.cancache.agent.net.protocol;
 
 import com.cancache.agent.cluster.ClusterClient;
+import com.cancache.agent.cluster.handoff.HandoffRejectedException;
 import com.cancache.agent.constants.CanCachedProtocol;
 import com.cancache.agent.core.StoredValueCodec;
 import io.vertx.core.buffer.Buffer;
@@ -13,6 +14,7 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Text protocol commands and cache operations, independent of TCP connections.
@@ -88,10 +90,10 @@ public final class CacheCommandProcessor
         registerStorage(registry, CanCachedProtocol.CAS, this::storeCas);
         registry.register(CanCachedProtocol.GET, parts -> new ImmediateCommand(() -> handleGet(parts, false)));
         registry.register(CanCachedProtocol.GETS, parts -> new ImmediateCommand(() -> handleGet(parts, true)));
-        registry.register(CanCachedProtocol.DELETE, parts -> new ImmediateCommand(() -> handleDelete(parts)));
-        registry.register(CanCachedProtocol.INCR, parts -> new ImmediateCommand(() -> handleIncrDecr(parts, true)));
-        registry.register(CanCachedProtocol.DECR, parts -> new ImmediateCommand(() -> handleIncrDecr(parts, false)));
-        registry.register(CanCachedProtocol.TOUCH, parts -> new ImmediateCommand(() -> handleTouch(parts)));
+        registry.register(CanCachedProtocol.DELETE, parts -> mutationCommand(parts, () -> handleDelete(parts)));
+        registry.register(CanCachedProtocol.INCR, parts -> mutationCommand(parts, () -> handleIncrDecr(parts, true)));
+        registry.register(CanCachedProtocol.DECR, parts -> mutationCommand(parts, () -> handleIncrDecr(parts, false)));
+        registry.register(CanCachedProtocol.TOUCH, parts -> mutationCommand(parts, () -> handleTouch(parts)));
         registry.register(CanCachedProtocol.FLUSH_ALL, parts -> new ImmediateCommand(() -> handleFlushAll(parts)));
         registry.register(CanCachedProtocol.STATS, parts -> new ImmediateCommand(this::handleStats));
         registry.register(CanCachedProtocol.VERSION, parts -> new ImmediateCommand(this::handleVersion));
@@ -105,6 +107,22 @@ public final class CacheCommandProcessor
     private void registerStorage(CommandRegistry.Builder registry, String name, StorageOperation operation)
     {
         registry.register(name, parts -> prepareStorageCommand(name, parts, operation));
+    }
+
+    private ImmediateCommand mutationCommand(String[] parts, Supplier<CommandResult> operation)
+    {
+        boolean noreply = "noreply".equalsIgnoreCase(parts[parts.length - 1]);
+        return new ImmediateCommand(() -> withHandoffResponse(noreply, operation));
+    }
+
+    private CommandResult withHandoffResponse(boolean noreply, Supplier<CommandResult> operation)
+    {
+        try {
+            return operation.get();
+        } catch (HandoffRejectedException e) {
+            return noreply ? CommandResult.continueWithoutResponse()
+                    : handleSimpleLine("SERVER_ERROR hinted handoff capacity exceeded");
+        }
     }
 
     @FunctionalInterface
@@ -164,7 +182,8 @@ public final class CacheCommandProcessor
 
         Duration ttl = parseExpiration(exptime);
         var pending = new PendingStorageCommand(command, parts[1], flags, ttl, (int) bytes, noreply, isCas, casUnique);
-        return new StorageCommand(pending, payload -> handleStoragePayload(pending, payload, operation));
+        return new StorageCommand(pending, payload -> withHandoffResponse(pending.noreply(),
+                () -> handleStoragePayload(pending, payload, operation)));
     }
 
     private CommandResult handleStoragePayload(PendingStorageCommand pending, Buffer payload, StorageOperation operation)

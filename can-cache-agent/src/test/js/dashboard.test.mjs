@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPoller } from "../../main/resources/META-INF/resources/agent/modules/poller.js";
 import { createAgentClient } from "../../main/resources/META-INF/resources/agent/modules/api.js";
-import { createDashboardState, collectTraffic, agentEndpoints } from "../../main/resources/META-INF/resources/agent/modules/model.js";
+import { createDashboardState, collectTraffic, agentEndpoints, agentReady } from "../../main/resources/META-INF/resources/agent/modules/model.js";
 import { endpoint } from "../../main/resources/META-INF/resources/agent/modules/format.js";
+import { createComparisonState, collectNodeTraffic, interruptComparison, toggleComparisonNode,
+    comparisonWindow, comparisonSeries, comparisonCsv, sortNodes } from "../../main/resources/META-INF/resources/agent/modules/comparison.js";
 
 const snapshot = (seconds, incoming, outgoing, startedAt = "agent-1") => ({
     now: new Date(1_800_000_000_000 + seconds * 1000).toISOString(),
@@ -14,6 +16,18 @@ const deferred = () => {
     const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
     return { promise, resolve, reject };
 };
+
+test("readiness requires routable upstreams and every enabled listener", () => {
+    const healthy = { listening: true, accepting: true, healthyInstances: 1,
+        agent: { registrationEnabled: true }, registrationListening: true };
+    assert.equal(agentReady(healthy), true);
+    assert.equal(agentReady(null), false);
+    assert.equal(agentReady({ ...healthy, healthyInstances: 0 }), false);
+    assert.equal(agentReady({ ...healthy, accepting: false }), false);
+    assert.equal(agentReady({ ...healthy, listening: false }), false);
+    assert.equal(agentReady({ ...healthy, registrationListening: false }), false);
+    assert.equal(agentReady({ ...healthy, agent: { registrationEnabled: false }, registrationListening: false }), true);
+});
 function harness(request) {
     let id = 0;
     const timers = new Map(), data = [], errors = [], loading = [];
@@ -148,4 +162,150 @@ test("HTTP adapter aborts hung requests and disables HTTP cache", async () => {
         return new Promise((resolve, reject) => options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true }));
     } });
     await assert.rejects(client.getSnapshot(), error => error.name === "AbortError");
+});
+
+const node = (address, incoming, outgoing = 0, errors = 0) => ({ address, nodeId: address,
+    bytesIn: incoming, bytesOut: outgoing, errorCount: errors, totalConnections: 1,
+    activeConnections: 2, pendingConnections: 1 });
+const nodeSnapshot = (seconds, nodes, startedAt = "agent-1") => ({ ...snapshot(seconds, 0, 0, startedAt), instances: nodes });
+
+test("comparison aligns per-node rates and reports traffic shares over the same intervals", () => {
+    const state = createComparisonState();
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 100, 200), node("b", 200, 300)]));
+    collectNodeTraffic(state, nodeSnapshot(3, [node("a", 400, 500, 2), node("b", 800, 900, 1)]));
+    assert.equal(state.latest.nodes.get("a").incomingRate, 100);
+    assert.equal(state.latest.nodes.get("b").outgoingRate, 200);
+    const window = comparisonWindow(state);
+    assert.equal(window.seconds, 3);
+    assert.equal(window.bytes, 1800);
+    assert.deepEqual(window.totals.get("a"), { incoming: 300, outgoing: 300, errors: 2 });
+    assert.deepEqual(state.selected, ["a", "b"]);
+});
+
+test("comparison enforces four selections and preserves an intentional empty selection", () => {
+    const state = createComparisonState();
+    for (const address of ["a", "b", "c", "d"]) assert.equal(toggleComparisonNode(state, address), true);
+    assert.equal(toggleComparisonNode(state, "e"), false);
+    assert.deepEqual(state.selected, ["a", "b", "c", "d"]);
+    for (const address of [...state.selected]) toggleComparisonNode(state, address);
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 1), node("b", 2)]));
+    assert.deepEqual(state.selected, []);
+});
+
+test("comparison distinguishes a measured zero from a missing counter or initial baseline", () => {
+    const state = createComparisonState();
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 10), node("b", 20)]));
+    assert.equal(state.latest, null);
+    assert.equal(comparisonCsv(state), null);
+    collectNodeTraffic(state, nodeSnapshot(3, [node("a", 10), node("b", 20)]));
+    assert.equal(state.latest.nodes.get("a").incomingRate, 0);
+    collectNodeTraffic(state, nodeSnapshot(6, [node("a", 10), { ...node("b", 20), bytesIn: undefined }]));
+    assert.equal(state.latest.nodes.has("b"), false);
+    assert.equal(comparisonWindow(state).aligned.length, 1);
+});
+
+for (const [reason, replacement] of [
+    ["agent restart", nodeSnapshot(6, [node("a", 40), node("b", 60)], "agent-2")],
+    ["clock rollback", nodeSnapshot(-1, [node("a", 40), node("b", 60)])]
+]) {
+    test(`comparison resets all history after ${reason}`, () => {
+        const state = createComparisonState();
+        collectNodeTraffic(state, nodeSnapshot(0, [node("a", 10), node("b", 20)]));
+        collectNodeTraffic(state, nodeSnapshot(3, [node("a", 20), node("b", 40)]));
+        collectNodeTraffic(state, replacement);
+        assert.equal(state.samples.length, 0);
+        assert.equal(state.latest, null);
+        assert.deepEqual(state.selected, ["a", "b"]);
+    });
+}
+
+test("counter reset creates a gap for that node without erasing other nodes' observations", () => {
+    const state = createComparisonState();
+    for (const [second, a, b] of [[0, 10, 20], [3, 20, 40], [6, 1, 60], [9, 11, 80]]) {
+        collectNodeTraffic(state, nodeSnapshot(second, [node("a", a), node("b", b)]));
+    }
+    assert.equal(state.samples[1].nodes.has("a"), false);
+    const series = comparisonSeries(state);
+    assert.equal(series[0].segments.length, 2);
+    assert.equal(series[1].segments.length, 1);
+    assert.equal(comparisonWindow(state).seconds, 6);
+});
+
+test("disappearing nodes require a fresh baseline and are excluded from common-period totals", () => {
+    const state = createComparisonState();
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 0), node("b", 0)]));
+    collectNodeTraffic(state, nodeSnapshot(3, [node("a", 30), node("b", 30)]));
+    collectNodeTraffic(state, nodeSnapshot(6, [node("a", 60)]));
+    collectNodeTraffic(state, nodeSnapshot(9, [node("a", 90), node("b", 90)]));
+    assert.equal(state.latest.nodes.has("b"), false);
+    collectNodeTraffic(state, nodeSnapshot(12, [node("a", 120), node("b", 120)]));
+    const window = comparisonWindow(state);
+    assert.equal(window.seconds, 6);
+    assert.equal(window.totals.get("a").incoming, 60);
+    assert.equal(window.totals.get("b").incoming, 60);
+    assert.equal(comparisonSeries(state)[1].segments.length, 2);
+});
+
+test("a changed node identity establishes a new baseline even if its counters increased", () => {
+    const state = createComparisonState();
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 0), node("b", 0)]));
+    collectNodeTraffic(state, nodeSnapshot(3, [node("a", 30), { ...node("b", 30), nodeId: "replacement" }]));
+    assert.equal(state.latest.nodes.has("b"), false);
+});
+
+test("paused, failed and long-gap observations never bridge missing measurement intervals", () => {
+    const state = createComparisonState();
+    const data = second => nodeSnapshot(second, [node("a", second * 10), node("b", second * 20)]);
+    collectNodeTraffic(state, data(0)); collectNodeTraffic(state, data(3));
+    collectNodeTraffic(state, data(6), false);
+    assert.equal(state.latest, null);
+    collectNodeTraffic(state, data(9));
+    assert.equal(state.latest, null);
+    collectNodeTraffic(state, data(12));
+    interruptComparison(state);
+    collectNodeTraffic(state, data(15)); collectNodeTraffic(state, data(18));
+    collectNodeTraffic(state, data(40));
+    assert.equal(state.latest, null);
+    collectNodeTraffic(state, data(43));
+    assert.equal(comparisonSeries(state)[0].segments.length, 4);
+    assert.equal(comparisonWindow(state).seconds, 12);
+});
+
+test("duplicate timestamps do not create samples or corrupt the preceding counter baseline", () => {
+    const state = createComparisonState();
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 0), node("b", 0)]));
+    collectNodeTraffic(state, nodeSnapshot(0, [node("a", 50), node("b", 50)]));
+    assert.equal(state.samples.length, 0);
+    collectNodeTraffic(state, nodeSnapshot(3, [node("a", 60), node("b", 60)]));
+    assert.equal(state.latest.nodes.get("a").incoming, 60);
+});
+
+test("comparison keeps bounded history and prioritizes selected nodes above its tracking limit", () => {
+    const state = createComparisonState();
+    toggleComparisonNode(state, "599"); toggleComparisonNode(state, "598");
+    for (let second = 0; second <= 600; second += 3) {
+        collectNodeTraffic(state, nodeSnapshot(second, Array.from({ length: 600 }, (_, i) => node(String(i), second))));
+    }
+    assert.ok(state.samples.length <= 120);
+    assert.ok(state.samples.every(sample => sample.time >= state.time - 300000 && sample.nodes.size <= 512));
+    assert.ok(state.latest.nodes.has("599"));
+    assert.ok(state.latest.nodes.has("598"));
+});
+
+test("comparison CSV exports only shared intervals and escapes spreadsheet formulas and quotes", () => {
+    const state = createComparisonState(), unsafe = '=HYPERLINK("bad", "name")';
+    collectNodeTraffic(state, nodeSnapshot(0, [node(unsafe, 0), node("b", 0)]));
+    collectNodeTraffic(state, nodeSnapshot(3, [node(unsafe, 30), node("b", 60)]));
+    collectNodeTraffic(state, nodeSnapshot(6, [node(unsafe, 60)]));
+    const csv = comparisonCsv(state);
+    assert.equal(csv.trim().split("\r\n").length, 3);
+    assert.ok(csv.includes('"\'=HYPERLINK(""bad"", ""name"")"'));
+    assert.ok(csv.includes('"30","0","10","0"'));
+});
+
+test("node sorting includes pending load, is deterministic and never mutates API data", () => {
+    const nodes = [node("a", 300), { ...node("b", 200), pendingConnections: 20 }];
+    assert.deepEqual(sortNodes(nodes, "load").map(item => item.address), ["b", "a"]);
+    assert.deepEqual(sortNodes(nodes, "traffic").map(item => item.address), ["a", "b"]);
+    assert.deepEqual(nodes.map(item => item.address), ["a", "b"]);
 });

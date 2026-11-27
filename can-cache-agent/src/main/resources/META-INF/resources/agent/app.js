@@ -4,13 +4,15 @@ import { createPoller } from "./modules/poller.js";
 import { createDashboardState, collectTraffic, eventKind } from "./modules/model.js";
 import { list } from "./modules/format.js";
 import { createNavigation } from "./modules/navigation.js";
-import { copy, exportSnapshot, initializeTheme } from "./modules/actions.js";
+import { copy, exportSnapshot, exportComparison, initializeTheme } from "./modules/actions.js";
+import { collectNodeTraffic, interruptComparison, toggleComparisonNode } from "./modules/comparison.js";
 import { views, renderView } from "./views/index.js";
 import { renderStatus } from "./views/overview.js";
 import { renderNodes } from "./views/instances.js";
 import { renderEvents } from "./views/activity.js";
 import { renderChart } from "./views/chart.js";
 import { renderDetail } from "./views/detail.js";
+import { renderComparison } from "./views/comparison.js";
 
 // Composition root: adapters, state and view strategies meet only here.
 const state = createDashboardState();
@@ -31,6 +33,7 @@ const poller = createPoller({
     },
     onData(data) {
         collectTraffic(state, data);
+        collectNodeTraffic(state.comparison, data, state.autoRefresh);
         state.payload = data; state.stale = false;
         $("error-banner").hidden = true; $("export-button").disabled = false;
         $("nav-event-dot").hidden = !list(data.latestEvents).some(event => eventKind(String(event)) === "ERROR");
@@ -38,8 +41,10 @@ const poller = createPoller({
     },
     onError(error) {
         state.stale = true; $("error-banner").hidden = false;
+        interruptComparison(state.comparison);
         text("error-message", `${error.name === "AbortError" ? "İstek zaman aşımına uğradı." : "Durum bilgisi alınamadı."} ${state.payload ? "Son alınan veriler gösteriliyor." : "Agent bağlantısını kontrol edin."}`);
         renderStatus(state);
+        if (state.view === "comparison") renderComparison(state);
         if (dialog.open) renderDetail(state);
     }
 });
@@ -47,17 +52,24 @@ const navigation = createNavigation({ state, views, onChange: render });
 $("refresh-button").addEventListener("click", poller.refresh);
 $("error-retry-button").addEventListener("click", poller.refresh);
 $("export-button").addEventListener("click", () => exportSnapshot(state));
+$("compare-export").addEventListener("click", () => exportComparison(state));
 $("auto-refresh-button").addEventListener("click", () => {
     state.autoRefresh = !state.autoRefresh;
+    interruptComparison(state.comparison);
     $("auto-refresh-button").setAttribute("aria-pressed", String(state.autoRefresh));
     text("auto-refresh-label", state.autoRefresh ? "Canlı" : "Duraklatıldı");
     $("auto-refresh-icon").replaceChildren(...icon(state.autoRefresh ? "pause" : "play").childNodes);
     text("next-refresh", state.autoRefresh ? "3 saniyede bir yenilenir" : "Otomatik yenileme duraklatıldı");
     renderStatus(state);
+    if (state.view === "comparison") renderComparison(state);
     poller.setEnabled(state.autoRefresh);
 });
 $("node-search").addEventListener("input", event => {
     state.search = event.target.value.trim().toLocaleLowerCase("tr-TR"); renderNodes(state);
+});
+$("node-sort").addEventListener("change", event => { state.nodeSort = event.target.value; renderNodes(state); });
+$("compare-search").addEventListener("input", event => {
+    state.comparison.search = event.target.value.trim().toLocaleLowerCase("tr-TR"); renderComparison(state);
 });
 const filters = [
     { attribute: "nodeFilter", selector: "[data-node-filter]", render: renderNodes },
@@ -68,6 +80,23 @@ document.addEventListener("click", event => {
     const target = event.target.closest("button");
     if (!target) return;
     if (target.dataset.copy) copy(target.dataset.copy);
+    if (target.dataset.compareNode) {
+        const address = target.dataset.compareNode;
+        if (!target.dataset.openComparison || !state.comparison.selected.includes(address)) {
+            toggleComparisonNode(state.comparison, address);
+        }
+        if (target.dataset.openComparison) location.hash = "comparison";
+        render();
+    }
+    for (const [attribute, key, parse] of [["compareRange", "range", Number], ["compareDirection", "direction", String]]) {
+        if (target.dataset[attribute] === undefined) continue;
+        state.comparison[key] = parse(target.dataset[attribute]);
+        const selector = attribute === "compareRange" ? "[data-compare-range]" : "[data-compare-direction]";
+        document.querySelectorAll(selector).forEach(button => {
+            button.classList.toggle("selected", button === target); button.setAttribute("aria-pressed", String(button === target));
+        });
+        renderComparison(state);
+    }
     if (target.dataset.node) {
         state.dialogOpenerKey = target.dataset.focusKey;
         state.dialogAddress = target.dataset.node;

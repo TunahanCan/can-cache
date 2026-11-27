@@ -1,9 +1,10 @@
 import { $, text, endpointRow, keyedButtons, preserveFocus } from "../modules/components.js";
 import { number, fmt, bytes, duration, date } from "../modules/format.js";
-import { agentEndpoints } from "../modules/model.js";
+import { agentEndpoints, agentReady } from "../modules/model.js";
 
 export function renderStatus(state) {
     const data = state.payload;
+    const ready = agentReady(data);
     let tone = "unknown", label = "Agent'a bağlanılıyor", detail = "İlk durum bilgisi bekleniyor";
     if (state.stale) {
         tone = "down"; label = "Agent bağlantısı kesildi";
@@ -20,10 +21,10 @@ export function renderStatus(state) {
     text("system-status-label", label);
     text("system-status-detail", detail);
     text("monitoring-label", state.stale ? "Bağlantı kesildi" : !state.autoRefresh ? "İzleme duraklatıldı" : data ? "Canlı izleme" : "Bağlanılıyor");
-    text("sidebar-agent-state", state.stale ? "Bağlantı kesildi" : data ? (data.accepting ? "Trafiğe hazır" : "Trafiğe hazır değil") : "Bağlantı bekleniyor");
+    text("sidebar-agent-state", state.stale ? "Bağlantı kesildi" : data ? (ready ? "Trafiğe hazır" : "Trafiğe hazır değil") : "Bağlantı bekleniyor");
     $("sidebar-status-dot").className = `dot ${tone}`;
     $("agent-ready-tag").className = `tag ${tone === "unknown" ? "neutral" : tone}`;
-    text("agent-ready-tag", state.stale ? "Çevrimdışı" : data?.accepting ? "Hazır" : "Bekliyor");
+    text("agent-ready-tag", state.stale ? "Çevrimdışı" : ready ? "Hazır" : "Bekliyor");
     text("footer-status", state.stale ? "Veriler güncel olmayabilir" : data ? `Son senkronizasyon ${date(data.now, true)}` : "Durum bilgisi bekleniyor");
     document.querySelector(".local-label .dot").className = `dot ${!state.autoRefresh && !state.stale ? "unknown" : tone}`;
 }

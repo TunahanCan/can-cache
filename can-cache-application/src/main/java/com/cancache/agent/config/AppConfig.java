@@ -13,20 +13,19 @@ import com.cancache.agent.core.CacheEngine;
 import com.cancache.agent.core.EvictionPolicyType;
 import com.cancache.agent.metric.MetricsRegistry;
 import com.cancache.agent.pubsub.Broker;
-import io.quarkus.arc.DefaultBean;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.vertx.core.Vertx;
-import io.vertx.core.VertxOptions;
 import io.vertx.core.WorkerExecutor;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.context.AutoClose;
 import jakarta.enterprise.inject.Disposes;
 import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * CDI tarafından yönetilen bu yapılandırma sınıfı, önbellek motoru, metrik
@@ -40,7 +39,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class AppConfig {
 
     private final AppProperties properties;
-    private final AtomicBoolean ownsVertx = new AtomicBoolean(false);
 
     @Inject
     public AppConfig(AppProperties properties) {
@@ -49,81 +47,29 @@ public class AppConfig {
 
     @Produces
     @Singleton
-    @DefaultBean
-    public Vertx vertx()
-    {
-        ownsVertx.set(true);
-        var network = properties.network();
-
-        VertxOptions options = new VertxOptions();
-
-        int eventLoopThreads = network.eventLoopThreads();
-        if (eventLoopThreads <= 0) {
-            eventLoopThreads = VertxOptions.DEFAULT_EVENT_LOOP_POOL_SIZE;
-        }
-        options.setEventLoopPoolSize(eventLoopThreads);
-
-        int workerThreads = Math.max(1, network.workerThreads());
-        options.setWorkerPoolSize(workerThreads);
-
-        if (shouldPreferNativeTransport()) {
-            options.setPreferNativeTransport(true);
-        }
-
-        return Vertx.vertx(options);
-    }
-
-    void disposeVertx(@Disposes Vertx vertx)
-    {
-        if (ownsVertx.get()) {
-            vertx.close().toCompletionStage().toCompletableFuture().join();
-        }
-    }
-
-    private boolean shouldPreferNativeTransport()
-    {
-        String osName = System.getProperty("os.name", "");
-        if (osName == null || !osName.toLowerCase(Locale.ROOT).contains("linux")) {
-            return false;
-        }
-
-        return isNativeTransportAvailable("io.netty.channel.epoll.Epoll")
-                || isNativeTransportAvailable("io.netty.incubator.channel.uring.IOUring");
-    }
-
-    private boolean isNativeTransportAvailable(String className)
-    {
-        try {
-            Class<?> clazz = Class.forName(className);
-            return (boolean) clazz.getMethod("isAvailable").invoke(null);
-        } catch (ReflectiveOperationException | LinkageError e) {
-            return false;
-        }
-    }
-
-    @Produces
-    @Singleton
     public WorkerExecutor workerExecutor(Vertx vertx)
     {
-        int poolSize = Math.max(4, Runtime.getRuntime().availableProcessors());
+        int poolSize = Math.max(1, properties.network().workerThreads());
         return vertx.createSharedWorkerExecutor("can-cache-worker", poolSize, 1, TimeUnit.MINUTES);
     }
 
     void disposeWorkerExecutor(@Disposes WorkerExecutor workerExecutor)
     {
-        workerExecutor.close();
+        workerExecutor.close().toCompletionStage().toCompletableFuture().join();
     }
 
 
     @Produces
     @Singleton
+    @AutoClose
     public CacheEngine<String, String> cacheEngine(
             MetricsRegistry metrics,
             Broker broker,
-            Vertx vertx)
+            Vertx vertx,
+            MeterRegistry meterRegistry)
     {
         var cacheProps = properties.cache();
-        return CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8)
+        CacheEngine<String, String> engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8)
         .segments(cacheProps.segments())
         .maxCapacity(cacheProps.maxCapacity())
         .cleanerPollMillis(cacheProps.cleanerPollMillis())
@@ -132,10 +78,8 @@ public class AppConfig {
         .broker(broker)
         .vertx(vertx)
         .build();
-    }
-
-    void disposeCacheEngine(@Disposes CacheEngine<String, String> engine) {
-        engine.close();
+        Gauge.builder("cache_expiration_entries", engine, CacheEngine::expirationEntryCount).register(meterRegistry);
+        return engine;
     }
 
     @Produces
@@ -218,13 +162,17 @@ public class AppConfig {
 
     @Produces
     @Singleton
-    public HintedHandoffService hintedHandoffService(MetricsRegistry metrics)
+    public HintedHandoffService hintedHandoffService(MetricsRegistry metrics, MeterRegistry meterRegistry)
     {
-        return new HintedHandoffService(metrics);
+        var limits = properties.cluster().hintedHandoff();
+        return new HintedHandoffService(metrics, new HintedHandoffService.Settings(
+                limits.maxHintsPerNode(), limits.maxHints(), limits.maxBytesPerNode(), limits.maxBytes(),
+                limits.maxNodes(), limits.maxAge()), meterRegistry);
     }
 
     @Produces
     @Singleton
+    @AutoClose
     public ClusterClient clusterClient(
             ConsistentHashRing<Node<String, String>> ring,
             CoordinationService coordinationService,
@@ -238,8 +186,4 @@ public class AppConfig {
                 readRepair.maxThreads(), readRepair.queueCapacity(), readRepair.rateLimitPerSecond()));
     }
 
-    void disposeClusterClient(@Disposes ClusterClient clusterClient)
-    {
-        clusterClient.close();
-    }
 }

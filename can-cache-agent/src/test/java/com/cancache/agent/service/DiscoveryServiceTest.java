@@ -3,9 +3,12 @@ package com.cancache.agent.service;
 import com.cancache.agent.config.AgentConfig;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import io.vertx.core.dns.DnsClient;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -14,6 +17,42 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DiscoveryServiceTest {
+
+    @Test
+    void stoppingClosesTheDnsClientAndCancelsItsTimerOnlyOnce() {
+        DiscoveryService service = service();
+        AtomicInteger closedClients = new AtomicInteger();
+        AtomicInteger cancelledTimers = new AtomicInteger();
+        DnsClient dns = (DnsClient) Proxy.newProxyInstance(DnsClient.class.getClassLoader(),
+                new Class<?>[]{DnsClient.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "resolveA" -> Future.succeededFuture(List.of("10.0.0.1"));
+                    case "close" -> {
+                        closedClients.incrementAndGet();
+                        yield Future.succeededFuture();
+                    }
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        service.vertx = (Vertx) Proxy.newProxyInstance(Vertx.class.getClassLoader(),
+                new Class<?>[]{Vertx.class}, (proxy, method, arguments) -> switch (method.getName()) {
+                    case "createDnsClient" -> dns;
+                    case "setPeriodic" -> 17L;
+                    case "cancelTimer" -> {
+                        assertEquals(17L, arguments[0]);
+                        cancelledTimers.incrementAndGet();
+                        yield true;
+                    }
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+
+        service.start();
+        service.stop();
+        service.stop();
+
+        assertEquals(1, closedClients.get());
+        assertEquals(1, cancelledTimers.get());
+        assertTrue(service.refreshNowAsync().succeeded());
+        assertEquals(1, service.metrics.dnsChanges());
+    }
 
     @Test
     void shouldShareAnInFlightLookupAndNormalizeItsResult() {

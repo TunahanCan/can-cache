@@ -1,7 +1,6 @@
 package com.cancache.agent.service;
 
 import com.cancache.agent.config.AgentConfig;
-import com.cancache.agent.config.AgentConfigValidator;
 import com.cancache.agent.model.NodeStats;
 import com.cancache.agent.model.UpstreamAddress;
 import com.cancache.agent.model.UpstreamState;
@@ -39,9 +38,6 @@ public class HealthService {
 
     @Inject
     AgentConfig config;
-
-    @Inject
-    AgentConfigValidator configValidator;
 
     @Inject
     UpstreamRegistry registry;

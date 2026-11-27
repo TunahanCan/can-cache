@@ -1,6 +1,6 @@
 package com.cancache.agent.integration;
 
-import com.fasterxml.jackson.databind.JsonNode;
+import tools.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -17,7 +17,7 @@ class AgentTopologyIntegrationTest extends IntegrationTestSupport {
         Map<String, JsonNode> instances = IntegrationEnvironment.instances(status);
         for (var node : IntegrationEnvironment.nodes()) {
             JsonNode actual = instances.get(node.address());
-            assertFalse(actual.path("nodeId").asText().isBlank(), actual.toString());
+            assertFalse(actual.path("nodeId").asString().isBlank(), actual.toString());
             assertEquals(node.cache().port(), actual.path("cachePort").asInt());
             assertEquals(node.replication().port(), actual.path("replicationPort").asInt());
             assertTrue(actual.path("httpPort").asInt() > 0, actual.toString());

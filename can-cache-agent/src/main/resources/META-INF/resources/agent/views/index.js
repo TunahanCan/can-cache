@@ -3,6 +3,7 @@ import { renderNodes } from "./instances.js";
 import { renderPorts } from "./ports.js";
 import { renderConnections, renderEvents } from "./activity.js";
 import { renderChart } from "./chart.js";
+import { renderComparison } from "./comparison.js";
 
 /** Add a screen here, then give its HTML section the matching data-views key. */
 export const views = Object.freeze({
@@ -15,6 +16,11 @@ export const views = Object.freeze({
         label: "Instance'lar", title: "Cache instance’ları",
         description: "Cache instance'larınızın sağlığını, servislerini ve veri akışını izleyin.",
         render: [renderNodes]
+    },
+    comparison: {
+        label: "Karşılaştırma", title: "Trafiğin hangi node’a gittiğini görün.",
+        description: "Instance'ları aynı zaman aralığında karşılaştırın. Trafik hızı, bağlantı yükü ve hata artışları.",
+        render: [renderComparison]
     },
     ports: {
         label: "Port haritası", title: "Servis ve port haritası",
@@ -35,7 +41,10 @@ export const views = Object.freeze({
 
 export function renderView(state) {
     renderStatus(state);
-    if (!state.payload) return;
+    if (!state.payload) {
+        if (state.view === "comparison") renderComparison(state);
+        return;
+    }
     renderSummary(state.payload);
     views[state.view].render.forEach(render => render(state));
 }

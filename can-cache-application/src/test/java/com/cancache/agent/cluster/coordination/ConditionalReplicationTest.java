@@ -41,9 +41,11 @@ class ConditionalReplicationTest {
         engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8)
                 .segments(2).maxCapacity(64).vertx(vertx).build();
         AppProperties.Replication replication = config(AppProperties.Replication.class, Map.of(
-                "bindHost", "127.0.0.1", "advertiseHost", "127.0.0.1", "port", 0));
+                "bindHost", "127.0.0.1", "advertiseHost", "127.0.0.1", "port", 0,
+                "connectTimeoutMillis", 1000));
         AppProperties.Cluster cluster = config(AppProperties.Cluster.class, Map.of("replication", replication));
-        AppProperties properties = config(AppProperties.class, Map.of("cluster", cluster));
+        AppProperties.Cancache cancache = config(AppProperties.Cancache.class, Map.of("maxItemSizeBytes", 1048576));
+        AppProperties properties = config(AppProperties.class, Map.of("cluster", cluster, "cancache", cancache));
         server = new ReplicationServer(engine, new ClusterState("test-node", null), properties, workers, vertx);
         server.start();
         remote = new RemoteNode("test-node", "127.0.0.1", server.actualPort(), 1000, vertx, 8, 32);

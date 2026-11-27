@@ -59,6 +59,8 @@ agent:
 
 # Quarkus settings
 quarkus:
+  vertx:
+    native-transport: if-available
   application:
     name: can-cache-agent
   http:

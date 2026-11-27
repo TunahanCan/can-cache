@@ -305,8 +305,9 @@ TTL iki mekanizmayla uygulanır:
 1. Lazy expiration
    - `get` sırasında entry expired ise silinir ve miss döner.
 2. Active expiration
-   - `DelayQueue<ExpiringKey>` içine expire zamanı yazılır.
-   - Background cleaner süresi gelen key'leri temizler.
+   - Her segmentin indeksli min-heap'i, TTL'li key başına tek deadline tutar.
+   - Yazma/CAS/replay mevcut deadline'ı aynı segment kilidi altında günceller; silme, eviction ve clear kaydı kaldırır.
+   - Background cleaner süresi gelen key'i map ve indeksten atomik olarak temizler; eski TTL kayıtları birikmez.
 
 Bu ikisi birlikte kullanılır çünkü sadece lazy cleanup yapılırsa okunmayan expired key bellekte kalır; sadece active cleanup yapılırsa cleaner gecikirse expired veri kısa süre map içinde durabilir.
 

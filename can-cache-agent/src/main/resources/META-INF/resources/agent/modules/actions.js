@@ -1,4 +1,5 @@
 import { $, text, el, icon } from "./components.js";
+import { comparisonCsv } from "./comparison.js";
 
 let toastTimer;
 function toast(message) {
@@ -39,4 +40,14 @@ export function exportSnapshot(state) {
     const url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" }));
     const link = el("a"); link.href = url; link.download = `can-cache-rapor-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); toast("Durum raporu indirildi");
+}
+
+export function exportComparison(state) {
+    const csv = comparisonCsv(state.comparison);
+    if (!csv) return;
+    const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+    const link = el("a"); link.href = url;
+    link.download = `can-cache-karsilastirma-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`;
+    document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Ortak ölçüm aralıkları CSV olarak indirildi");
 }

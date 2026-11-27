@@ -6,6 +6,7 @@ group = 'com.cancache'
 version = '1.0.0-SNAPSHOT'
 
 def quarkusJvmArgs = [
+        '--enable-native-access=ALL-UNNAMED',
         '--add-opens=java.base/java.lang=ALL-UNNAMED',
         '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED'
 ]
@@ -15,6 +16,8 @@ java {
         languageVersion = JavaLanguageVersion.of(25)
     }
 }
+
+def quarkusJava = javaToolchains.launcherFor(java.toolchain)
 
 dependencies {
     implementation enforcedPlatform(
@@ -26,15 +29,23 @@ dependencies {
     implementation 'io.quarkus:quarkus-smallrye-health'
     implementation 'io.quarkus:quarkus-micrometer-registry-prometheus'
 
+    // Quarkus chooses an available Linux transport; versions come from its BOM.
+    for (arch in ['linux-x86_64', 'linux-aarch_64']) {
+        runtimeOnly "io.netty:netty-transport-native-epoll::${arch}"
+        runtimeOnly "io.netty:netty-transport-native-io_uring::${arch}"
+    }
+
     testImplementation 'io.quarkus:quarkus-junit'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 quarkus {
     buildForkOptions {
+        executable = quarkusJava.get().executablePath.asFile.absolutePath
         jvmArgs(quarkusJvmArgs)
     }
     codeGenForkOptions {
+        executable = quarkusJava.get().executablePath.asFile.absolutePath
         jvmArgs(quarkusJvmArgs)
     }
 }
@@ -50,4 +61,14 @@ tasks.named('quarkusDev') {
 
 tasks.named('quarkusRun') {
     jvmArguments.addAll(quarkusJvmArgs)
+}
+
+tasks.register('dashboardTest', Exec) {
+    group = 'verification'
+    description = 'Runs dashboard regression tests using Node.js (22 or later).'
+    commandLine 'node', '--test', 'src/test/js/dashboard.test.mjs'
+}
+
+tasks.named('check') {
+    dependsOn tasks.named('dashboardTest')
 }

@@ -15,7 +15,7 @@
 <a id="english"></a>
 ## English
 
-`can-cache` is a Quarkus 3 based, memcached-text-protocol compatible distributed in-memory cache.
+`can-cache` is a Quarkus 4 based, memcached-text-protocol compatible distributed in-memory cache.
 
 ### What is in this repository?
 
@@ -49,9 +49,18 @@ require a majority of replica responses. This adds replica reads compared with t
 Deletion and expired-version markers remain in the bounded in-memory cache until eviction, clear or restart,
 so deletion protection is limited to that retention period and is not durable.
 
+Expiry metadata keeps one indexed deadline per expiring key. Hinted handoff has configurable per-node/global
+count and estimated-byte limits under `app.cluster.hinted-handoff.*`. When a required hint cannot be retained,
+the client receives `SERVER_ERROR hinted handoff capacity exceeded`; existing accepted hints are retained and
+reachable replicas may already contain the partial write. See [limits and acceptance policy](docs/QUARKUS4_REVIEW.md#bellek-sınırları-ve-handoff-kabul-politikası).
+
 ### Quick start
 
 Requirements: Java 25 + Gradle Wrapper.
+
+`./gradlew build` also runs the dashboard tests and requires Node.js 22+.
+Quarkus code generation and packaging use the Java 25 toolchain, even when the Gradle daemon runs on Java 21.
+Migration findings and validation are recorded in [the Quarkus 4 review](docs/QUARKUS4_REVIEW.md).
 
 ```bash
 # run core server
@@ -100,7 +109,8 @@ Run agent:
 Clients connect only to the agent (`agent.listen.port`), while agent balances traffic across healthy cache nodes.
 Open `http://localhost:8080/agent/` for the admin dashboard: instance health and details, cache/HTTP/replication
 ports, agent listener ports, live traffic, completed connections, and events. The panel includes search, status
-filters, endpoint copying, JSON export, and light/dark themes. Port metadata comes from the running cache nodes;
+filters, endpoint copying, JSON export, and light/dark themes. Compare 2–4 nodes by traffic rate, connection load,
+and interval errors, then export the observed intervals as CSV. Port metadata comes from the running cache nodes;
 legacy registrations and DNS-only nodes show unknown HTTP/replication ports. Health and Prometheus endpoints are available at
 `/q/health/live`, `/q/health/ready`, and `/q/metrics`.
 The HTTP operations surface binds to loopback by default. Put it behind an authenticated reverse proxy before
@@ -204,7 +214,7 @@ existing packaged builds. If another process owns a required port, startup fails
 <a id="turkce"></a>
 ## Türkçe
 
-`can-cache`, Quarkus 3 üzerinde çalışan, memcached metin protokolü ile uyumlu dağıtık bellek içi cache sunucusudur.
+`can-cache`, Quarkus 4 üzerinde çalışan, memcached metin protokolü ile uyumlu dağıtık bellek içi cache sunucusudur.
 
 ### Bu repoda neler var?
 
@@ -238,9 +248,18 @@ strict quorum okumaları replikaların çoğunluğundan yanıt gerektirir. Bu, e
 göre ek replika okumaları getirir. Silme ve süresi dolmuş sürüm işaretleri, kapasitesi sınırlı bellek içi cache'te eviction,
 clear veya yeniden başlatmaya kadar tutulur. Silme koruması bu saklama süresiyle sınırlıdır, kalıcı değildir.
 
+Expiration metadata her TTL'li anahtar için tek indeks kaydı tutar. Handoff adet ve tahmini byte sınırları
+node başına ve global olarak `app.cluster.hinted-handoff.*` altında ayarlanır. Gerekli hint saklanamıyorsa
+istemci `SERVER_ERROR hinted handoff capacity exceeded` alır; önceden kabul edilen hint'ler korunur.
+Erişilebilir replikalarda yazı kısmen uygulanmış olabilir. [Sınırlar ve kabul politikası](docs/QUARKUS4_REVIEW.md#bellek-sınırları-ve-handoff-kabul-politikası).
+
 ### Hızlı başlangıç
 
 Gereksinimler: Java 25 + Gradle Wrapper.
+
+`./gradlew build` panel testlerini de çalıştırır; bunun için Node.js 22+ gerekir.
+Gradle daemon'u Java 21 ile çalışsa bile Quarkus kod üretimi ve paketleme Java 25 toolchain'ini kullanır.
+Geçiş bulguları ve doğrulama sonuçları [Quarkus 4 incelemesinde](docs/QUARKUS4_REVIEW.md) yer alır.
 
 ```bash
 # çekirdek sunucuyu çalıştır
@@ -287,7 +306,8 @@ Agent çalıştırma:
 ```
 
 İstemciler sadece agent'a bağlanır (`agent.listen.port`), agent sağlıklı cache node'ları arasında trafiği dağıtır.
-Canlı panel için `http://localhost:8080/agent/` adresini açın. Sağlık ve Prometheus endpoint'leri
+Canlı panel için `http://localhost:8080/agent/` adresini açın. Karşılaştırma ekranında 2–4 node'un trafik hızını,
+bağlantı yükünü ve aralıktaki hata artışını yan yana izleyebilir, ölçümleri CSV olarak indirebilirsiniz. Sağlık ve Prometheus endpoint'leri
 `/q/health/live`, `/q/health/ready` ve `/q/metrics` altında sunulur.
 HTTP operasyon yüzeyi varsayılan olarak yalnız loopback üzerinde dinler. Güvenilir host veya ağ dışına açmadan
 önce kimlik doğrulamalı bir reverse proxy arkasına alın.

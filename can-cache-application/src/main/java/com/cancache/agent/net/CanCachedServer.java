@@ -10,6 +10,7 @@ import com.cancache.agent.net.protocol.CacheCommandProcessor;
 import com.cancache.agent.net.protocol.StorageCommand;
 import io.quarkus.runtime.Startup;
 import io.vertx.core.Vertx;
+import io.vertx.core.WorkerExecutor;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.NetServerOptions;
@@ -36,6 +37,7 @@ public class CanCachedServer implements AutoCloseable
     private static final Logger LOG = Logger.getLogger(CanCachedServer.class);
     private static final byte[] CRLF = new byte[]{'\r', '\n'};
     private static final int BUFFER_COMPACT_THRESHOLD = 64 * 1024;
+    private static final int MAX_COMMAND_LINE_BYTES = 64 * 1024;
     private final Vertx vertx;
     private final AppProperties.Network networkConfig;
     private final CacheCommandProcessor commands;
@@ -43,6 +45,7 @@ public class CanCachedServer implements AutoCloseable
 
     private volatile boolean running;
     private NetServer netServer;
+    private WorkerExecutor commandExecutor;
     private AutoCloseable removalSubscription;
 
     @Inject
@@ -62,6 +65,8 @@ public class CanCachedServer implements AutoCloseable
     @PostConstruct
     void start()
     {
+        commandExecutor = vertx.createSharedWorkerExecutor("can-cache-commands",
+                Math.max(1, networkConfig.workerThreads()));
         NetServerOptions options = new NetServerOptions()
                 .setHost(networkConfig.host())
                 .setPort(networkConfig.port())
@@ -74,6 +79,9 @@ public class CanCachedServer implements AutoCloseable
         try {
             netServer.listen().toCompletionStage().toCompletableFuture().join();
         } catch (RuntimeException e) {
+            commandExecutor.close();
+            commandExecutor = null;
+            netServer.close();
             throw new IllegalStateException("Failed to bind cancached port", e);
         }
 
@@ -127,6 +135,10 @@ public class CanCachedServer implements AutoCloseable
                 LOG.debug("Failed to close net server", e);
             }
         }
+        if (commandExecutor != null) {
+            commandExecutor.close().toCompletionStage().toCompletableFuture().join();
+            commandExecutor = null;
+        }
     }
 
     private final class ConnectionContext
@@ -176,6 +188,14 @@ public class CanCachedServer implements AutoCloseable
                 }
 
                 int lineEnd = indexOfCrlf();
+                boolean awaitingFinalNewline = readableBytes() == MAX_COMMAND_LINE_BYTES + 1
+                        && buffer.getByte(buffer.length() - 1) == '\r';
+                if ((lineEnd < 0 && readableBytes() > MAX_COMMAND_LINE_BYTES && !awaitingFinalNewline)
+                        || lineEnd - readOffset > MAX_COMMAND_LINE_BYTES) {
+                    closed = true;
+                    socket.end(Buffer.buffer("CLIENT_ERROR command line too long\r\n"));
+                    return;
+                }
                 if (lineEnd < 0) {
                     return;
                 }
@@ -204,15 +224,24 @@ public class CanCachedServer implements AutoCloseable
         private void executeCommand(Supplier<CommandResult> executor)
         {
             processing = true;
-            vertx.executeBlocking(executor::get, false).onComplete(ar -> {
-                processing = false;
+            // One command and response in flight per connection bounds both the
+            // input buffer and queued writes while preserving pipeline ordering.
+            socket.pause();
+            commandExecutor.executeBlocking(executor::get, false).onComplete(ar -> {
                 if (closed) {
                     return;
                 }
                 if (ar.succeeded()) {
                     CommandResult result = ar.result();
                     if (result != null && result.response() != null && result.response().length() > 0) {
-                        socket.write(result.response());
+                        socket.write(result.response()).onComplete(written -> {
+                            if (written.failed() || !result.keepAlive()) {
+                                close();
+                            } else {
+                                continueReading();
+                            }
+                        });
+                        return;
                     }
                     if (result != null && !result.keepAlive()) {
                         close();
@@ -225,8 +254,20 @@ public class CanCachedServer implements AutoCloseable
                     close();
                     return;
                 }
-                processBuffer();
+                continueReading();
             });
+        }
+
+        private void continueReading()
+        {
+            processing = false;
+            if (closed) {
+                return;
+            }
+            processBuffer();
+            if (!closed && !processing) {
+                socket.resume();
+            }
         }
 
         private int readableBytes()
@@ -266,7 +307,7 @@ public class CanCachedServer implements AutoCloseable
         {
             if (!closed) {
                 closed = true;
-                socket.close();
+                socket.end();
             }
         }
     }

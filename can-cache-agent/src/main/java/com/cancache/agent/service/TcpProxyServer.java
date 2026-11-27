@@ -1,7 +1,6 @@
 package com.cancache.agent.service;
 
 import com.cancache.agent.config.AgentConfig;
-import com.cancache.agent.config.AgentConfigValidator;
 import com.cancache.agent.model.ConnectionContext;
 import com.cancache.agent.model.ConnectionRecord;
 import com.cancache.agent.model.NodeStats;
@@ -45,9 +44,6 @@ public class TcpProxyServer {
 
     @Inject
     AgentConfig config;
-
-    @Inject
-    AgentConfigValidator configValidator;
 
     @Inject
     UpstreamRegistry registry;
@@ -420,7 +416,7 @@ public class TcpProxyServer {
 
             lastActivityNanos = System.nanoTime();
             int length = buffer.length();
-            target.write(buffer, result -> {
+            target.write(buffer).onComplete(result -> {
                 if (result.failed()) {
                     String targetSide = inbound ? "upstream" : "downstream";
                     if (inbound) {

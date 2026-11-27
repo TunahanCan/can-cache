@@ -3,6 +3,8 @@ package com.cancache.agent.metric;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.Executors;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -60,6 +62,31 @@ class MetricsComponentsTest
             assertEquals(1_000, sample.minNs(), "Minimum duration should be 1000");
             assertEquals(2_000, sample.maxNs(), "Maximum duration should be 2000");
             assertTrue(sample.avgNs() >= 1_000, "Average duration should be reasonable");
+            assertEquals(1_000, sample.p50Ns());
+            assertEquals(2_000, sample.p95Ns());
+        }
+
+        @Test
+        void shouldKeepConcurrentSamplesConsistentAndIgnoreNegativeDurations() throws Exception
+        {
+            Timer timer = new Timer("concurrent", 128);
+            timer.record(-1);
+            assertEquals(0, timer.snapshot().count());
+            assertEquals(0, timer.snapshot().p95Ns());
+            try (var workers = Executors.newFixedThreadPool(8)) {
+                for (int worker = 0; worker < 8; worker++) {
+                    workers.submit(() -> {
+                        for (int i = 1; i <= 1_000; i++) timer.record(i);
+                    });
+                }
+            }
+            Timer.Sample sample = timer.snapshot();
+            assertEquals(8_000, sample.count());
+            assertEquals(4_004_000, sample.totalNs());
+            assertEquals(1, sample.minNs());
+            assertEquals(1_000, sample.maxNs());
+            assertTrue(sample.p50Ns() > 0);
+            assertTrue(sample.p95Ns() <= sample.maxNs());
         }
     }
 

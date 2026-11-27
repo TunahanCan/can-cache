@@ -1,6 +1,6 @@
 # Integration tests
 
-Gerçek TCP ve HTTP üzerinden çalışan JUnit 5 paketi. Varsayılan topoloji,
+Gerçek TCP ve HTTP üzerinden çalışan, JUnit ve Jackson 3 sürümlerini Quarkus 4 BOM'undan alan test paketi. Varsayılan topoloji,
 `local-setup.sh` tarafından açılan **1 agent + 3 cache instance** yapısıdır.
 `integrationTest` bağlantı/topoloji hatalarında başarısız olur; servis yokken
 bütün testleri atlayıp başarılı rapor üretmez.

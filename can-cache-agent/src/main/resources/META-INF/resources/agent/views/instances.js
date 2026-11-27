@@ -1,16 +1,17 @@
 import { $, text, el, icon, statusTag, portBadge, keyedButtons, preserveFocus } from "../modules/components.js";
 import { number, fmt, list, bytes, nodeName } from "../modules/format.js";
+import { sortNodes } from "../modules/comparison.js";
 
 export function renderNodes(state) {
     const nodes = list(state.payload?.instances);
     text("filter-all-count", nodes.length);
     text("filter-up-count", nodes.filter(node => node.state === "UP").length);
     text("filter-issue-count", nodes.filter(node => node.state !== "UP").length);
-    const matching = nodes.filter(node => {
+    const matching = sortNodes(nodes.filter(node => {
         const matchesState = state.nodeFilter === "ALL" || (state.nodeFilter === "UP" ? node.state === "UP" : node.state !== "UP");
         return matchesState && [node.nodeId, node.address, node.host, node.cachePort, node.httpPort, node.replicationHost, node.replicationPort]
             .join(" ").toLocaleLowerCase("tr-TR").includes(state.search);
-    });
+    }), state.nodeSort);
     const maxBytes = Math.max(1, ...nodes.map(node => number(node.bytesIn) + number(node.bytesOut)));
     const rows = matching.map(node => {
         const row = el("tr");
@@ -29,8 +30,16 @@ export function renderNodes(state) {
         const detail = el("button", "detail-button");
         detail.dataset.node = node.address; detail.setAttribute("aria-label", `${nodeName(node)} detayını aç`);
         detail.append(icon("chevron-right"));
+        const compare = el("button", "detail-button comparison-shortcut");
+        const selected = state.comparison.selected.includes(node.address);
+        compare.dataset.compareNode = node.address; compare.dataset.openComparison = "true";
+        compare.title = selected ? "Karşılaştırmayı aç" : "Karşılaştırmaya ekle";
+        compare.setAttribute("aria-label", `${nodeName(node)} ${compare.title.toLocaleLowerCase("tr-TR")}`);
+        compare.append(icon("chart"));
+        compare.disabled = !selected && state.comparison.selected.length >= 4;
+        const actions = el("div", "node-row-actions"); actions.append(compare, detail);
         [identity, statusTag(node), portBadge(node.host, node.cachePort), portBadge(node.host, node.httpPort),
-            portBadge(node.replicationHost, node.replicationPort), connection, traffic, detail].forEach(content => {
+            portBadge(node.replicationHost, node.replicationPort), connection, traffic, actions].forEach(content => {
             const cell = el("td"); cell.append(content); row.append(cell);
         });
         keyedButtons(row, node.address);
