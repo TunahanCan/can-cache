@@ -6,6 +6,8 @@ import com.cancache.agent.cluster.coordination.ReplicationServer;
 import io.quarkus.value.registry.ValueRegistry;
 import io.quarkus.vertx.http.HttpServer;
 import io.vertx.core.Vertx;
+import io.vertx.core.Future;
+import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetServer;
 import org.junit.jupiter.api.Test;
 
@@ -13,6 +15,7 @@ import java.time.Duration;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +25,41 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CanCacheAgentConnectorRegistrationTest {
+
+    @Test
+    void startupWaitBelowOneHundredMillisecondsShouldReportUnreachableInsteadOfInvalidClampBounds() {
+        AppProperties base = properties(1, "cache-token");
+        AppProperties.Agent agent = (AppProperties.Agent) Proxy.newProxyInstance(AppProperties.class.getClassLoader(),
+                new Class<?>[]{AppProperties.Agent.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "requiredOnStartup" -> true;
+                    case "startupWait" -> Duration.ofMillis(50);
+                    default -> method.invoke(base.agent(), args);
+                });
+        AppProperties properties = (AppProperties) Proxy.newProxyInstance(AppProperties.class.getClassLoader(),
+                new Class<?>[]{AppProperties.class}, (proxy, method, args) -> method.getName().equals("agent")
+                        ? agent : method.invoke(base, args));
+        NetClient client = (NetClient) Proxy.newProxyInstance(NetClient.class.getClassLoader(),
+                new Class<?>[]{NetClient.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "connect" -> Future.failedFuture("controlled connection refusal");
+                    case "close" -> Future.succeededFuture();
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        Vertx vertx = (Vertx) Proxy.newProxyInstance(Vertx.class.getClassLoader(), new Class<?>[]{Vertx.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "createNetClient" -> client;
+                    case "setTimer" -> 1L;
+                    case "cancelTimer" -> true;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        CanCacheAgentConnector connector = new CanCacheAgentConnector(vertx, properties);
+        try {
+            var failure = assertThrows(IllegalStateException.class, connector::start);
+            assertTrue(failure.getMessage().contains("unreachable"));
+            assertTrue(failure.getMessage().contains("after waiting 50 ms"));
+        } finally {
+            connector.stop();
+        }
+    }
 
     @Test
     void shouldSendTokenAndWaitForRegistrationAcknowledgement() throws Exception {
@@ -300,6 +338,11 @@ class CanCacheAgentConnectorRegistrationTest {
             @Override
             public int replicationFactor() {
                 return 1;
+            }
+
+            @Override
+            public Optional<List<String>> strictMembers() {
+                return Optional.empty();
             }
 
             @Override

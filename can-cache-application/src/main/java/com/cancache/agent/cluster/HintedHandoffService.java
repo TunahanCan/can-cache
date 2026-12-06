@@ -50,6 +50,8 @@ public final class HintedHandoffService {
             .comparingLong((PendingHint pending) -> pending.expiresAt).thenComparingLong(pending -> pending.sequence));
     private final Settings settings;
     private final LongSupplier clockMillis;
+    private final FlushState flushState;
+    private FlushState.Generation prunedGeneration = FlushState.Generation.INITIAL;
     private final Counter enqueued;
     private final Counter replayed;
     private final Counter replayFailures;
@@ -74,8 +76,18 @@ public final class HintedHandoffService {
     }
 
     HintedHandoffService(MetricsRegistry metrics, Settings settings, MeterRegistry registry, LongSupplier clockMillis) {
+        this(metrics, settings, registry, clockMillis, new FlushState());
+    }
+
+    public HintedHandoffService(MetricsRegistry metrics, Settings settings, MeterRegistry registry, FlushState flushState) {
+        this(metrics, settings, registry, () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime()), flushState);
+    }
+
+    private HintedHandoffService(MetricsRegistry metrics, Settings settings, MeterRegistry registry,
+                                LongSupplier clockMillis, FlushState flushState) {
         this.settings = Objects.requireNonNull(settings, "settings");
         this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
+        this.flushState = Objects.requireNonNull(flushState, "flushState");
         enqueued = counter(metrics, "enqueued");
         replayed = counter(metrics, "replayed");
         replayFailures = counter(metrics, "failures");
@@ -95,6 +107,10 @@ public final class HintedHandoffService {
     private static Counter counter(MetricsRegistry metrics, String suffix) {
         String name = "hinted_handoff_" + suffix + "_total";
         return metrics == null ? new Counter(name) : metrics.counter(name);
+    }
+
+    FlushState flushState() {
+        return flushState;
     }
 
     public void recordSet(String nodeId, String key, String value, Duration ttl) {
@@ -118,7 +134,7 @@ public final class HintedHandoffService {
         }
         // Version metadata alone is retained; do not keep a decoded copy of the value.
         ReplicaRecord record = hint instanceof SetHint set ? ReplicaRecord.decode(set.value()) : null;
-        Version version = record == null ? null : new Version(record.revision(), record.writer());
+        Version version = record == null ? null : Version.of(record);
         if (version != null) {
             bytes += 64 + stringBytes(version.writer());
             SetHint set = (SetHint) hint;
@@ -128,6 +144,10 @@ public final class HintedHandoffService {
         synchronized (admissionLock) {
             long now = clockMillis.getAsLong();
             expireLocked(now);
+            if (flushed(version, prunedGeneration)) {
+                obsolete.inc();
+                return;
+            }
             NodeQueue queue = queues.get(nodeId);
             if (queue != null && now - queue.head.oldestAcceptedAt >= settings.maxAge().toMillis()) {
                 throw reject("max-age");
@@ -221,6 +241,27 @@ public final class HintedHandoffService {
     }
 
     private void expireLocked(long now) {
+        FlushState.Generation cutoff = flushState.active();
+        if (!prunedGeneration.equals(cutoff)) {
+            // Do not unlink an owned in-flight hint here. Its finally block checks the fence.
+            var queuesIterator = queues.values().iterator();
+            while (queuesIterator.hasNext()) {
+                NodeQueue queue = queuesIterator.next();
+                for (PendingHint pending = queue.head; pending != null; ) {
+                    PendingHint next = pending.next;
+                    if (queue.inFlight != pending && flushed(pending.version, cutoff)) {
+                        removeLocked(pending, false);
+                        obsolete.inc();
+                    }
+                    pending = next;
+                }
+                if (queue.head == null && queue.inFlight == null) {
+                    queuesIterator.remove();
+                    pendingBytes -= queue.bytes;
+                }
+            }
+            prunedGeneration = cutoff;
+        }
         var iterator = expirations.iterator();
         while (iterator.hasNext()) {
             PendingHint pending = iterator.next();
@@ -235,6 +276,11 @@ public final class HintedHandoffService {
             }
             expired.inc();
         }
+    }
+
+    private static boolean flushed(Version version, FlushState.Generation cutoff) {
+        FlushState.Generation generation = version == null ? FlushState.Generation.INITIAL : version.generation();
+        return generation.compareTo(cutoff) < 0;
     }
 
     public int pendingFor(String nodeId) {
@@ -294,7 +340,7 @@ public final class HintedHandoffService {
                         String current = node.get(key(pending.hint));
                         ReplicaRecord currentRecord = ReplicaRecord.decode(current);
                         terminalFalse = Objects.equals(current, value(pending.hint))
-                                || (currentRecord != null && new Version(currentRecord.revision(), currentRecord.writer())
+                                || (currentRecord != null && Version.of(currentRecord)
                                 .compareTo(pending.version) > 0);
                     }
                     completed = true;
@@ -307,7 +353,12 @@ public final class HintedHandoffService {
                 } finally {
                     synchronized (admissionLock) {
                         queue.inFlight = null;
-                        if (completed && (applied || terminalFalse)) removeLocked(pending, true);
+                        if (completed && (applied || terminalFalse)) {
+                            removeLocked(pending, true);
+                        } else if (flushed(pending.version, flushState.active())) {
+                            removeLocked(pending, true);
+                            obsolete.inc();
+                        }
                     }
                 }
                 if (!completed || (!applied && !terminalFalse)) return;
@@ -336,9 +387,15 @@ public final class HintedHandoffService {
         return value == null ? 0 : 2L * value.length();
     }
 
-    private record Version(long revision, String writer) implements Comparable<Version> {
+    private record Version(long revision, String writer, FlushState.Generation generation) implements Comparable<Version> {
+        static Version of(ReplicaRecord record) {
+            return new Version(record.revision(), record.writer(), record.generation());
+        }
+
         @Override
         public int compareTo(Version other) {
+            int generationOrder = generation.compareTo(other.generation);
+            if (generationOrder != 0) return generationOrder;
             int order = Long.compare(revision, other.revision);
             return order == 0 ? writer.compareTo(other.writer) : order;
         }

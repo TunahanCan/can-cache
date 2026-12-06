@@ -11,8 +11,8 @@ import org.eclipse.microprofile.health.Readiness;
 
 @Readiness
 @ApplicationScoped
-public class AgentReadinessCheck implements HealthCheck {
-
+public class AgentReadinessCheck implements HealthCheck
+{
     @Inject
     TcpProxyServer proxyServer;
 
@@ -23,7 +23,8 @@ public class AgentReadinessCheck implements HealthCheck {
     UpstreamRegistry registry;
 
     @Override
-    public HealthCheckResponse call() {
+    public HealthCheckResponse call()
+    {
         boolean ready = proxyServer.isReady() && registrationService.isOperational();
         return HealthCheckResponse.named("can-cache-agent-ready")
                 .status(ready)

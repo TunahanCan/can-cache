@@ -21,6 +21,7 @@ import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import org.jboss.logging.Logger;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -38,15 +39,14 @@ public class CanCachedServer implements AutoCloseable
     private static final byte[] CRLF = new byte[]{'\r', '\n'};
     private static final int BUFFER_COMPACT_THRESHOLD = 64 * 1024;
     private static final int MAX_COMMAND_LINE_BYTES = 64 * 1024;
+    private static final Duration SHUTDOWN_GRACE = Duration.ofSeconds(5);
     private final Vertx vertx;
     private final AppProperties.Network networkConfig;
     private final CacheCommandProcessor commands;
-    private final CacheEngine<String, String> localEngine;
 
     private volatile boolean running;
     private NetServer netServer;
     private WorkerExecutor commandExecutor;
-    private AutoCloseable removalSubscription;
 
     @Inject
     public CanCachedServer(Vertx vertx,
@@ -57,9 +57,9 @@ public class CanCachedServer implements AutoCloseable
         this.vertx = Objects.requireNonNull(vertx, "vertx");
         this.networkConfig = Objects.requireNonNull(properties.network(), "networkConfig");
         var cancacheConfig = Objects.requireNonNull(properties.cancache(), "cancacheConfig");
+        Objects.requireNonNull(localEngine, "localEngine");
         this.commands = new CacheCommandProcessor(clusterClient, cancacheConfig.maxItemSizeBytes(),
-                cancacheConfig.maxCasRetries());
-        this.localEngine = Objects.requireNonNull(localEngine, "localEngine");
+                cancacheConfig.maxCasRetries(), localEngine::liveItemCount);
     }
 
     @PostConstruct
@@ -76,18 +76,18 @@ public class CanCachedServer implements AutoCloseable
 
         netServer = vertx.createNetServer(options);
         netServer.connectHandler(this::onClientConnected);
+        running = true;
         try {
             netServer.listen().toCompletionStage().toCompletableFuture().join();
         } catch (RuntimeException e) {
+            running = false;
             commandExecutor.close();
             commandExecutor = null;
             netServer.close();
             throw new IllegalStateException("Failed to bind cancached port", e);
         }
 
-        running = true;
         LOG.infof("cancached-compatible server listening on %s:%d", networkConfig.host(), netServer.actualPort());
-        removalSubscription = localEngine.onRemoval(key -> commands.itemRemoved());
     }
 
     private void onClientConnected(NetSocket socket)
@@ -99,6 +99,7 @@ public class CanCachedServer implements AutoCloseable
         commands.connectionOpened();
 
         ConnectionContext context = new ConnectionContext(socket);
+        socket.shutdownHandler(v -> context.beginDrain());
         socket.closeHandler(v -> {
             context.onClosed();
             commands.connectionClosed();
@@ -107,7 +108,7 @@ public class CanCachedServer implements AutoCloseable
             if (LOG.isDebugEnabled()) {
                 LOG.debugf(e, "Client %s disconnected with error", socket.remoteAddress());
             }
-            socket.close();
+            context.close();
         });
         socket.handler(context::handleData);
     }
@@ -119,20 +120,16 @@ public class CanCachedServer implements AutoCloseable
 
     @PreDestroy
     @Override
-    public void close()
+    public synchronized void close()
     {
         running = false;
-        if (removalSubscription != null) {
-            try {
-                removalSubscription.close();
-            } catch (Exception ignored) {
-            }
-        }
         if (netServer != null) {
             try {
-                netServer.close().toCompletionStage().toCompletableFuture().join();
+                netServer.shutdown(SHUTDOWN_GRACE).toCompletionStage().toCompletableFuture().join();
             } catch (RuntimeException e) {
                 LOG.debug("Failed to close net server", e);
+            } finally {
+                netServer = null;
             }
         }
         if (commandExecutor != null) {
@@ -157,9 +154,14 @@ public class CanCachedServer implements AutoCloseable
 
         private void handleData(Buffer data)
         {
-            if (closed) return;
+            if (closed || !running) return;
             buffer.appendBuffer(data);
             processBuffer();
+        }
+
+        private void beginDrain()
+        {
+            if (!processing) close();
         }
 
         private void onClosed()
@@ -172,7 +174,7 @@ public class CanCachedServer implements AutoCloseable
 
         private void processBuffer()
         {
-            while (!closed && !processing)
+            while (!closed && !processing && running)
             {
                 if (pendingStorage != null)
                 {
@@ -192,8 +194,7 @@ public class CanCachedServer implements AutoCloseable
                         && buffer.getByte(buffer.length() - 1) == '\r';
                 if ((lineEnd < 0 && readableBytes() > MAX_COMMAND_LINE_BYTES && !awaitingFinalNewline)
                         || lineEnd - readOffset > MAX_COMMAND_LINE_BYTES) {
-                    closed = true;
-                    socket.end(Buffer.buffer("CLIENT_ERROR command line too long\r\n"));
+                    close(Buffer.buffer("CLIENT_ERROR command line too long\r\n"));
                     return;
                 }
                 if (lineEnd < 0) {
@@ -264,8 +265,12 @@ public class CanCachedServer implements AutoCloseable
             if (closed) {
                 return;
             }
+            if (!running) {
+                close();
+                return;
+            }
             processBuffer();
-            if (!closed && !processing) {
+            if (!closed && !processing && running) {
                 socket.resume();
             }
         }
@@ -305,9 +310,17 @@ public class CanCachedServer implements AutoCloseable
 
         private void close()
         {
+            close(null);
+        }
+
+        private void close(Buffer finalResponse)
+        {
             if (!closed) {
                 closed = true;
-                socket.end();
+                // Explicit close also fires the Vert.x shutdown handler. Disarm it when this connection is ready to end.
+                socket.shutdownHandler(null);
+                if (finalResponse == null) socket.end();
+                else socket.end(finalResponse);
             }
         }
     }

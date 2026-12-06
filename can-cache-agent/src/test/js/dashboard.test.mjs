@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createPoller } from "../../main/resources/META-INF/resources/agent/modules/poller.js";
 import { createAgentClient } from "../../main/resources/META-INF/resources/agent/modules/api.js";
-import { createDashboardState, collectTraffic, agentEndpoints, agentReady } from "../../main/resources/META-INF/resources/agent/modules/model.js";
+import { createDashboardState, collectTraffic, interruptTraffic, trafficWindow, agentEndpoints, agentReady } from "../../main/resources/META-INF/resources/agent/modules/model.js";
+import { renderChart } from "../../main/resources/META-INF/resources/agent/views/chart.js";
 import { endpoint } from "../../main/resources/META-INF/resources/agent/modules/format.js";
 import { createComparisonState, collectNodeTraffic, interruptComparison, toggleComparisonNode,
     comparisonWindow, comparisonSeries, comparisonCsv, sortNodes } from "../../main/resources/META-INF/resources/agent/modules/comparison.js";
@@ -75,6 +76,69 @@ test("traffic retains only its bounded five-minute window", () => {
     for (let second = 0; second <= 600; second += 3) collectTraffic(state, snapshot(second, second * 100, second * 200));
     assert.ok(state.samples.length <= 120);
     assert.ok(state.samples.every(item => item.time >= Date.parse(snapshot(300).now)));
+});
+
+test("overview requires a new baseline after pause, failure and long observation gaps", () => {
+    const state = createDashboardState();
+    const data = second => snapshot(second, second * 100, second * 200);
+    collectTraffic(state, data(0)); collectTraffic(state, data(3));
+    assert.equal(state.latestTraffic.incoming, 100);
+    interruptTraffic(state);
+    collectTraffic(state, data(6), false);
+    assert.equal(state.latestTraffic, null, "manual refresh during pause is not a traffic observation");
+    collectTraffic(state, data(9));
+    assert.equal(state.latestTraffic, null);
+    collectTraffic(state, data(12));
+    interruptTraffic(state);
+    collectTraffic(state, data(15)); collectTraffic(state, data(18));
+    collectTraffic(state, data(60));
+    assert.equal(state.latestTraffic, null);
+    collectTraffic(state, data(63));
+    assert.deepEqual(trafficWindow(state).segments.map(segment => segment.map(sample => [sample.from, sample.time])),
+        [[0, 3], [9, 12], [15, 18], [60, 63]].map(([from, time]) => [[Date.parse(data(from).now), Date.parse(data(time).now)]]));
+    collectTraffic(state, data(663));
+    assert.equal(state.latestTraffic, null);
+    assert.equal(trafficWindow(state).samples.length, 0, "a 600-second average must not enter the 90-second window");
+});
+
+test("overview remembers agent identity across interruptions and filters whole intervals by window", () => {
+    const state = createDashboardState();
+    collectTraffic(state, snapshot(0, 0, 0)); collectTraffic(state, snapshot(3, 300, 600));
+    interruptTraffic(state);
+    collectTraffic(state, snapshot(6, 0, 0, "agent-2"));
+    assert.equal(state.samples.length, 0);
+    collectTraffic(state, snapshot(9, 300, 600, "agent-2"));
+    state.range = 2;
+    assert.equal(trafficWindow(state).samples.length, 0, "do not attribute bytes outside the window to its final timestamp");
+});
+
+test("overview chart draws separate lines and fill areas across gaps and hides stale rates", () => {
+    const elements = new Map();
+    const element = () => ({ attributes: {}, textContent: "", children: [],
+        setAttribute(key, value) { this.attributes[key] = value; },
+        replaceChildren(...children) { this.children = children; },
+        querySelector() { return this.path ??= element(); } });
+    const previousDocument = globalThis.document;
+    globalThis.document = {
+        getElementById(id) { if (!elements.has(id)) elements.set(id, element()); return elements.get(id); },
+        createElement: element
+    };
+    try {
+        const state = createDashboardState();
+        for (const second of [0, 3, 6, 30, 33]) collectTraffic(state, snapshot(second, second * 100, second * 200));
+        renderChart(state);
+        assert.equal(elements.get("traffic-line-in").attributes.d.match(/M/g).length, 2);
+        assert.equal(elements.get("traffic-area").attributes.d.match(/Z/g).length, 2);
+        assert.equal(elements.get("rate-in").textContent, "100 B/sn");
+        state.stale = true; interruptTraffic(state); renderChart(state);
+        assert.equal(elements.get("rate-in").textContent, "—");
+        assert.equal(elements.get("chart-empty").hidden, true, "historical samples remain visible");
+        state.stale = false; state.autoRefresh = false; renderChart(state);
+        assert.equal(elements.get("rate-out").textContent, "—");
+    } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
 });
 
 test("poller prevents overlapping requests and schedules after completion", async () => {

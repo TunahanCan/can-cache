@@ -89,7 +89,9 @@ cache node'ları aynı build'i çalıştırmalıdır.
 
 Kod: `ConsistentHashRing`
 
-Ring, node ID'lerini sanal node suffixleriyle hashleyip `TreeMap<Integer,N>` içinde tutar. Key hash'i bulunduktan sonra algoritma şu sırayla çalışır:
+Ring, her sanal node'u hash, node ID ve vnode numarasıyla sıralar. Aynı hash'e
+sahip farklı node'lar halkada ayrı kalır. Key hash'i bulunduktan sonra algoritma
+şu sırayla çalışır:
 
 1. Key hash'inden başlayan tail map taranır.
 2. Karşılaşılan node'lar `LinkedHashSet` ile tekilleştirilir.
@@ -105,7 +107,25 @@ Bu yaklaşım iki özellik sağlar:
 
 Kod: `ClusterClient#set`, `ClusterClient#delete`, `ClusterClient#compareAndSwap`
 
-Yazma yolu `majority(nodes.size())` ile quorum eşiğini hesaplar. Replikasyon faktörü 3 ise quorum 2'dir.
+Varsayılan `DEGRADED` politika yazma çoğunluğunu o anda keşfedilen replica setinden
+hesaplar. RF=3 ve üç görünür replica için eşik 2'dir. Keşif bir üyeyi çıkardığında
+set ve eşik küçülebilir.
+
+`STRICT` için bütün node'larda aynı `app.cluster.strict-members` listesi, RF ve
+vnode sayısı kullanılmalıdır. Liste benzersiz `app.cluster.discovery.node-id`
+değerlerini içerir. RF=1 için liste belirtilmezse tek üye yerel node'dur. Örneğin:
+
+```properties
+app.cluster.replication-factor=3
+app.cluster.read-repair.quorum-policy=STRICT
+app.cluster.strict-members=cache-1,cache-2,cache-3
+```
+
+STRICT, replica yerleşimini bu sabit listeden ve çoğunluk eşiğini yapılandırılan
+RF'den hesaplar. Keşif yalnızca erişilebilir endpoint'leri belirler. RF=3'te
+kesintiden sonra tek node yazıyı kabul etmez ve quorum okuması miss döner.
+ADD/CAS, yapılandırılmış primary'ye ulaşmayı gerektirir. Üye listesi değişikliği
+bütün node'ların koordineli yeniden yapılandırılmasını gerektirir.
 
 Akış:
 
@@ -115,7 +135,25 @@ Akış:
 4. Başarısız veya exception atan replica için hint kaydedilir.
 5. Leader başarısızlığı quorum da sağlanamıyorsa exception olarak yukarı taşınır.
 
-Bu model availability ile consistency arasında pratik bir denge kurar: tüm node'lar gerekmeyebilir, ama çoğunluk kaybedilmişse yazma kabul edilmez.
+Yazma acknowledge edilmeden önce bazı replikalara uygulanmış olabilir. Bu durum,
+quorum veya handoff kabul hatası sonrasında bir okumanın kısmi yazıyla karşılaşmasına
+izin verir.
+
+#### Flush
+
+`flush_all` mevcut üyelere tek bir flush nesli ve aktivasyon zamanı yollar. Her
+node deadline'a kendi işlem yolunda ve temizleyicisinde uyar. Önceki neslin
+kayıtları okunamaz ve sonraki handoff, repair veya bootstrap ile yeniden
+uygulanamaz. Yeni yazılar aktif nesli taşır. Üyeler heartbeat ile flush durumunu
+paylaşır ve yeni endpoint rotaya girmeden önce bilinen flush durumunu alır.
+Flush ACK'i gönderilen üye setinin tamamı onay verince döner. Bir onay eksik
+kalırsa istemci hata alabilir ve flush bir kısım node'da uygulanmış olabilir.
+STRICT modunda flush için yapılandırılmış üyelerin tamamı gerekir.
+
+Flush nesli bellek içindedir. Gecikmeli flush için node saatlerinin senkron olması
+gerekir. Replika flush komutu ve etkin flush nesli sonrasında üretilen kayıtlar
+bütün peer'larda güncel sürüm gerektirir. Dağıtım sırasında eski ve yeni peer'lar
+aynı cluster'da çalışırken flush garantisine güvenilmemelidir.
 
 ### 3.3. Hinted handoff
 
@@ -291,6 +329,7 @@ Bu modelin amacı, arka plan bakım işlerinin client trafiğini boğmasını en
 | Ayar | Etki |
 | --- | --- |
 | `app.cluster.replication-factor` | Her key için kaç replica seçileceği |
+| `app.cluster.strict-members` | STRICT için tüm node'larda ortak, virgülle ayrılmış sabit üyelik listesi |
 | `app.cluster.virtual-nodes` | Ring dağılımını yumuşatan sanal node sayısı |
 | `app.cluster.discovery.*` | Multicast heartbeat ve failure timeout davranışı |
 | `app.cluster.coordination.task-threads` | Coordination executor thread sayısı |

@@ -9,12 +9,12 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.util.concurrent.BlockingDeque;
-import java.util.concurrent.LinkedBlockingDeque;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * TCP soket bağlantılarını havuzlayan ve yeniden kullanan bileşen.
@@ -30,14 +30,13 @@ public class SocketConnectionPool implements AutoCloseable {
     private final int maxPoolSize;
     private final int connectTimeoutMillis;
     private final int socketTimeoutMillis;
-    private final long maxIdleTimeMillis;
+    private final long maxIdleTimeNanos;
     private final long acquireTimeoutMillis;
 
-    private final BlockingDeque<PooledSocket> pool;
+    private final Deque<PooledSocket> idle = new ArrayDeque<>();
+    private final Set<PooledSocket> borrowed = new HashSet<>();
     private final Semaphore connectionPermits;
-    private final AtomicInteger totalConnections = new AtomicInteger(0);
-    private final AtomicInteger activeConnections = new AtomicInteger(0);
-    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile boolean closed;
 
     /**
      * Yeni bir connection pool oluşturur.
@@ -57,10 +56,9 @@ public class SocketConnectionPool implements AutoCloseable {
         this.port = port;
         this.maxPoolSize = Math.max(1, maxPoolSize);
         this.connectTimeoutMillis = Math.max(100, connectTimeoutMillis);
-        this.socketTimeoutMillis = Math.max(5000, connectTimeoutMillis * 2);
-        this.maxIdleTimeMillis = Math.max(1L, maxIdleTimeMillis);
+        this.socketTimeoutMillis = (int) Math.clamp(2L * connectTimeoutMillis, 5000L, Integer.MAX_VALUE);
+        this.maxIdleTimeNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1L, maxIdleTimeMillis));
         this.acquireTimeoutMillis = Math.max(1L, acquireTimeoutMillis);
-        this.pool = new LinkedBlockingDeque<>(this.maxPoolSize);
         this.connectionPermits = new Semaphore(this.maxPoolSize, true);
     }
 
@@ -71,88 +69,56 @@ public class SocketConnectionPool implements AutoCloseable {
      * @throws IOException Bağlantı kurulamazsa
      */
     public PooledSocket acquire() throws IOException {
-        if (closed.get()) {
-            throw new IOException("Connection pool is closed");
-        }
-
         if (!acquirePermit()) {
             throw new IOException("Timeout acquiring pooled connection");
         }
 
-        activeConnections.incrementAndGet();
         boolean success = false;
         try {
-            if (closed.get()) {
-                throw new IOException("Connection pool is closed");
+            synchronized (this) {
+                ensureOpen();
+                reapIdleConnections();
+                PooledSocket socket = idle.pollFirst();
+                if (socket != null) {
+                    borrowed.add(socket);
+                    success = true;
+                    return socket;
+                }
             }
-            PooledSocket pooled = acquireIdleConnection();
-            if (pooled == null) {
-                pooled = createNewConnection();
+            PooledSocket socket = createNewConnection();
+            synchronized (this) {
+                if (closed) {
+                    closeQuietly(socket);
+                    ensureOpen();
+                }
+                borrowed.add(socket);
+                success = true;
+                return socket;
             }
-            if (closed.get()) {
-                closeQuietly(pooled);
-                decrementTotalConnections();
-                throw new IOException("Connection pool is closed");
-            }
-            pooled.markBorrowed();
-            success = true;
-            return pooled;
         } finally {
-            if (!success) {
-                decrementActiveConnections();
-                connectionPermits.release();
-            }
+            if (!success) connectionPermits.release();
         }
     }
 
-    /**
-     * Bağlantıyı havuza iade eder.
-     *
-     * @param pooledSocket İade edilecek bağlantı
-     */
-    public void release(PooledSocket pooledSocket) {
-        if (pooledSocket == null) {
-            return;
+    /** Returns a healthy connection to the pool it was borrowed from. */
+    public synchronized void release(PooledSocket socket) {
+        if (!borrowed.remove(socket)) return;
+
+        if (isValid(socket)) {
+            socket.markReturned();
+            idle.addFirst(socket);
+        } else {
+            closeQuietly(socket);
         }
-
-        decrementActiveConnections();
-
-        try {
-            if (closed.get() || !isValid(pooledSocket)) {
-                closeQuietly(pooledSocket);
-                decrementTotalConnections();
-                return;
-            }
-
-            pooledSocket.markReturned();
-
-            // Havuza geri ekle
-            if (!pool.offerFirst(pooledSocket)) {
-                // Havuz dolu, bağlantıyı kapat
-                closeQuietly(pooledSocket);
-                decrementTotalConnections();
-            }
-        } finally {
-            connectionPermits.release();
-        }
+        connectionPermits.release();
     }
 
-    /**
-     * Bağlantıyı havuza iade etmeden kapatır (hata durumlarında).
-     *
-     * @param pooledSocket Kapatılacak bağlantı
-     */
-    public void discard(PooledSocket pooledSocket) {
-        if (pooledSocket == null) {
-            return;
-        }
-        decrementActiveConnections();
-        try {
-            closeQuietly(pooledSocket);
-            decrementTotalConnections();
-        } finally {
-            connectionPermits.release();
-        }
+    /** Closes a connection without making it available for another request. */
+    public synchronized void discard(PooledSocket socket) {
+        if (!borrowed.remove(socket)) return;
+
+        closeQuietly(socket);
+        connectionPermits.release();
     }
 
     private PooledSocket createNewConnection() throws IOException {
@@ -162,30 +128,24 @@ public class SocketConnectionPool implements AutoCloseable {
             socket.setKeepAlive(true);
             socket.setSoTimeout(socketTimeoutMillis);
             socket.connect(new InetSocketAddress(host, port), connectTimeoutMillis);
-
             PooledSocket pooled = new PooledSocket(socket);
             socket = null;
-            totalConnections.incrementAndGet();
-
-            LOG.debugf("Created new connection to %s:%d (total: %d, active: %d)",
-                    host, port, totalConnections.get(), activeConnections.get());
-
             return pooled;
-        } catch (IOException e) {
-            throw e;
         } finally {
-            if (socket != null) {
-                closeRawSocket(socket);
-            }
+            if (socket != null) closeRawSocket(socket);
+        }
+    }
+
+    private void ensureOpen() throws IOException {
+        if (closed) {
+            throw new IOException("Connection pool is closed");
         }
     }
 
     private boolean acquirePermit() throws IOException {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(acquireTimeoutMillis);
         while (true) {
-            if (closed.get()) {
-                throw new IOException("Connection pool is closed");
-            }
+            ensureOpen();
 
             long remainingNanos = deadlineNanos - System.nanoTime();
             if (remainingNanos <= 0L) {
@@ -204,37 +164,21 @@ public class SocketConnectionPool implements AutoCloseable {
         }
     }
 
-    private PooledSocket acquireIdleConnection() {
-        PooledSocket pooled = pool.pollFirst();
-        while (pooled != null) {
-            if (isValid(pooled)) {
-                return pooled;
+    synchronized void reapIdleConnections() {
+        long now = System.nanoTime();
+        idle.removeIf(socket -> {
+            if (isValid(socket) && now - socket.lastUsedNanos < maxIdleTimeNanos) {
+                return false;
             }
-            closeQuietly(pooled);
-            decrementTotalConnections();
-            pooled = pool.pollFirst();
-        }
-        return null;
+            closeQuietly(socket);
+            return true;
+        });
     }
 
-    private boolean isValid(PooledSocket pooled) {
-        if (pooled == null) {
-            return false;
-        }
-
-        // Idle timeout kontrolü
-        if (System.currentTimeMillis() - pooled.lastUsedTime() > maxIdleTimeMillis) {
-            LOG.debugf("Connection expired due to idle timeout: %s:%d", host, port);
-            return false;
-        }
-
-        // Socket durumu kontrolü
+    private static boolean isValid(PooledSocket pooled) {
         Socket socket = pooled.socket();
-        return socket != null
-                && !socket.isClosed()
-                && socket.isConnected()
-                && !socket.isInputShutdown()
-                && !socket.isOutputShutdown();
+        return !socket.isClosed() && socket.isConnected()
+                && !socket.isInputShutdown() && !socket.isOutputShutdown();
     }
 
     private void closeQuietly(PooledSocket pooled) {
@@ -255,24 +199,8 @@ public class SocketConnectionPool implements AutoCloseable {
         }
     }
 
-    private void decrementActiveConnections() {
-        activeConnections.updateAndGet(current -> current > 0 ? current - 1 : 0);
-    }
-
-    private void decrementTotalConnections() {
-        totalConnections.updateAndGet(current -> current > 0 ? current - 1 : 0);
-    }
-
-    /**
-     * Havuz istatistiklerini döndürür.
-     */
-    public PoolStats getStats() {
-        return new PoolStats(
-                totalConnections.get(),
-                activeConnections.get(),
-                pool.size(),
-                maxPoolSize
-        );
+    public synchronized PoolStats getStats() {
+        return new PoolStats(idle.size() + borrowed.size(), borrowed.size(), idle.size(), maxPoolSize);
     }
 
     public String getHost() {
@@ -284,18 +212,13 @@ public class SocketConnectionPool implements AutoCloseable {
     }
 
     @Override
-    public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
-        }
-
-        LOG.debugf("Closing connection pool for %s:%d", host, port);
-
-        PooledSocket pooled;
-        while ((pooled = pool.pollFirst()) != null) {
-            closeQuietly(pooled);
-            decrementTotalConnections();
-        }
+    public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        idle.forEach(this::closeQuietly);
+        idle.clear();
+        borrowed.forEach(this::closeQuietly);
+        borrowed.clear();
     }
 
     /**
@@ -305,14 +228,13 @@ public class SocketConnectionPool implements AutoCloseable {
         private final Socket socket;
         private final DataInputStream in;
         private final DataOutputStream out;
-        private volatile long lastUsedTime;
-        private volatile long borrowedTime;
+        private long lastUsedNanos;
 
         PooledSocket(Socket socket) throws IOException {
             this.socket = socket;
             this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 8192));
             this.out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 8192));
-            this.lastUsedTime = System.currentTimeMillis();
+            markReturned();
         }
 
         public Socket socket() {
@@ -331,28 +253,12 @@ public class SocketConnectionPool implements AutoCloseable {
             out.flush();
         }
 
-        void markBorrowed() {
-            this.borrowedTime = System.currentTimeMillis();
-        }
-
-        void markReturned() {
-            this.lastUsedTime = System.currentTimeMillis();
-        }
-
-        long lastUsedTime() {
-            return lastUsedTime;
+        private void markReturned() {
+            lastUsedNanos = System.nanoTime();
         }
 
         @Override
         public void close() throws IOException {
-            try {
-                in.close();
-            } catch (IOException ignored) {
-            }
-            try {
-                out.close();
-            } catch (IOException ignored) {
-            }
             socket.close();
         }
     }

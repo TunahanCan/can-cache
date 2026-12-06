@@ -436,15 +436,17 @@ class ClusterClientTest
          * Verifies that the clear call is executed across all nodes.
          */
         @Test
-        void shouldInvokeClearOnAllNodes()
+        void shouldInstallSameFlushGenerationOnAllNodes()
         {
             // Given / When
             client.clear();
 
             // Then
-            assertEquals(1, leader.clearCalls, "Leader should receive clear call");
-            assertEquals(1, replica1.clearCalls, "Replica1 should receive clear call");
-            assertEquals(1, replica2.clearCalls, "Replica2 should receive clear call");
+            assertNotNull(leader.flush);
+            assertFalse(leader.flush.isEmpty());
+            assertEquals(leader.flush.active(), leader.flush.latest());
+            assertEquals(leader.flush, replica1.flush);
+            assertEquals(leader.flush, replica2.flush);
         }
     }
 
@@ -506,7 +508,7 @@ class ClusterClientTest
         private boolean throwGet;
         private String storedValue;
         private Duration lastTtl;
-        private int clearCalls;
+        private FlushState.Snapshot flush;
 
         FakeNode(String id)
         {
@@ -624,8 +626,12 @@ class ClusterClientTest
         @Override
         public void clear()
         {
-            clearCalls++;
             storedValue = null;
+        }
+
+        @Override
+        public void installFlush(FlushState.Snapshot snapshot) {
+            flush = snapshot;
         }
 
         @Override

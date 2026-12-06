@@ -1,5 +1,6 @@
 package com.cancache.agent.core;
 
+import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.codec.StringCodec;
 import com.cancache.agent.constants.NodeProtocol;
 import com.cancache.agent.metric.MetricsRegistry;
@@ -16,6 +17,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -40,6 +44,27 @@ class CacheEngineTest
                 .broker(broker)
                 .vertx(vertx)
                 .build();
+    }
+
+    @Test
+    void liveItemCountUsesReplicaAndProtocolExpiryAndTheActiveFlushGeneration()
+    {
+        long past = System.currentTimeMillis() - 1000;
+        String fresh = StoredValueCodec.encode(new StoredValueCodec.StoredValue(new byte[4096], 0, 1, 0));
+        String expired = StoredValueCodec.encode(new StoredValueCodec.StoredValue(new byte[4096], 0, 1, past));
+        assertTrue(engine.set("live", ReplicaRecord.create(fresh, null, 0).encode()));
+        assertTrue(engine.set("expired", ReplicaRecord.create(expired, null, 0).encode()));
+        assertTrue(engine.set("replica-expired", new ReplicaRecord(1, "writer", past, fresh).encode()));
+        assertTrue(engine.set("unversioned-expired", expired));
+        assertTrue(engine.set("removed", ReplicaRecord.create(null, null, 0).encode()));
+        assertTrue(engine.set("legacy", "legacy value"));
+        // A legacy string whose prefix looks expired still decodes as raw when the remainder is invalid.
+        assertTrue(engine.set("legacy-ambiguous", expired + "!"));
+        assertEquals(3, engine.liveItemCount());
+
+        var flush = engine.flushState().schedule(0);
+        assertTrue(engine.set("after-flush", ReplicaRecord.create(fresh, null, 0, flush.active()).encode()));
+        assertEquals(1, engine.liveItemCount());
     }
 
     @AfterEach
@@ -128,6 +153,54 @@ class CacheEngineTest
             assertEquals("value", engine.get("forever"), "Value should be accessible");
             assertTrue(engine.exists("forever"), "Key should exist");
         }
+    }
+
+    @Test
+    void callbackReinsertionRespectsCapacityAndCountsEachEviction() {
+        try (var single = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8)
+                .segments(1).maxCapacity(1).metrics(metrics).vertx(vertx).build()) {
+            assertTrue(single.set("first", "value"));
+            var once = new AtomicBoolean();
+            single.onRemoval(key -> {
+                if (once.compareAndSet(false, true)) single.set("from-listener", "value");
+            });
+            assertTrue(single.set("second", "value"));
+            assertEquals(1, single.size());
+            assertEquals("value", single.get("from-listener"));
+            assertEquals(2, metrics.counter("cache_evictions").get());
+            assertEquals(0, metrics.counter("cache_expirations").get());
+        }
+    }
+
+    @Test
+    void concurrentRemovalListenersCanWriteToOppositeSegments() throws InterruptedException {
+        engine.set("a", "old");
+        engine.set("b", "old");
+        var ready = new CountDownLatch(2);
+        var finished = new CountDownLatch(2);
+        engine.onRemoval(key -> {
+            ready.countDown();
+            try {
+                if (ready.await(3, TimeUnit.SECONDS)) {
+                    engine.set(key.equals("a") ? "b" : "a", "new");
+                    finished.countDown();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        Thread.ofVirtual().start(() -> engine.delete("a"));
+        Thread.ofVirtual().start(() -> engine.delete("b"));
+        assertTrue(finished.await(5, TimeUnit.SECONDS));
+        assertEquals("new", engine.get("a"));
+        assertEquals("new", engine.get("b"));
+    }
+
+    @Test
+    void explicitDeletePublishesOneEvent() {
+        engine.set("once", "value");
+        assertTrue(engine.delete("once"));
+        assertEquals(1, broker.events().stream().filter("keyspace:del:once"::equals).count());
     }
 
     @Test

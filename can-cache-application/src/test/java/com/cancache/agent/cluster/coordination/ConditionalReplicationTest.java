@@ -1,6 +1,7 @@
 package com.cancache.agent.cluster.coordination;
 
 import com.cancache.agent.cluster.ClusterState;
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.codec.StringCodec;
 import com.cancache.agent.config.AppProperties;
@@ -18,6 +19,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Map;
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -25,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConditionalReplicationTest {
@@ -58,6 +61,29 @@ class ConditionalReplicationTest {
         if (engine != null) engine.close();
         if (workers != null) workers.close().toCompletionStage().toCompletableFuture().join();
         if (vertx != null) vertx.close().toCompletionStage().toCompletableFuture().join();
+    }
+
+    @Test
+    void remoteFlushFencesPriorRecordsAndAllowsNewGeneration() {
+        String old = ReplicaRecord.create("old", null, 0).encode();
+        assertTrue(remote.apply("key", old, null));
+        var flush = new FlushState().schedule(0);
+
+        remote.installFlush(flush);
+
+        assertNull(remote.get("key"));
+        assertFalse(remote.apply("key", old, null));
+        String current = ReplicaRecord.create("current", null, 0, flush.active()).encode();
+        assertTrue(remote.compareAndSet("key", null, current, null));
+        assertEquals(current, remote.get("key"));
+        assertEquals(1, engine.liveItemCount());
+    }
+
+    @Test
+    void expiredLegacyCasLeavesExistingValueIntact() {
+        assertTrue(remote.set("key", "current", null));
+        assertFalse(remote.compareAndSwap("key", "replacement", 0, Duration.ofNanos(1)));
+        assertEquals("current", remote.get("key"));
     }
 
     @Test

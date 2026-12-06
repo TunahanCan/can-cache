@@ -3,9 +3,7 @@ package com.cancache.agent;
 import com.cancache.agent.dashboard.TuiDashboard;
 import io.quarkus.runtime.Quarkus;
 import io.quarkus.runtime.QuarkusApplication;
-import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.annotations.QuarkusMain;
-import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import org.jboss.logging.Logger;
 
@@ -30,8 +28,4 @@ public class AgentMain implements QuarkusApplication
         return 0;
     }
 
-    void onStop(@Observes ShutdownEvent event) {
-        LOG.info("Can-Cache-Agent stopping");
-        dashboard.stop();
-    }
 }

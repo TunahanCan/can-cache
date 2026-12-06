@@ -10,6 +10,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -43,11 +44,33 @@ class SocketConnectionPoolTest
             SocketConnectionPool.PooledSocket first = pool.acquire();
 
             pool.close();
+            assertTrue(first.socket().isClosed());
             pool.release(first);
 
             assertEquals(0, pool.getStats().totalConnections());
             assertEquals(0, pool.getStats().activeConnections());
             assertEquals(0, pool.getStats().idleConnections());
+        }
+    }
+
+    @Test
+    void closingAnEndpointPoolCannotReturnItsBorrowedSocketToAReplacementPool() throws Exception
+    {
+        try (LoopbackServer oldEndpoint = new LoopbackServer();
+             LoopbackServer newEndpoint = new LoopbackServer();
+             ConnectionPoolManager manager = new ConnectionPoolManager(1, 100)) {
+            SocketConnectionPool oldPool = manager.open("127.0.0.1", oldEndpoint.port());
+            SocketConnectionPool.PooledSocket oldSocket = oldPool.acquire();
+            SocketConnectionPool newPool = manager.open("127.0.0.1", newEndpoint.port());
+            SocketConnectionPool.PooledSocket newSocket = newPool.acquire();
+            newPool.release(newSocket);
+
+            manager.retire(oldPool);
+            oldPool.release(oldSocket);
+
+            assertTrue(oldSocket.socket().isClosed());
+            assertFalse(newSocket.socket().isClosed());
+            assertEquals(newEndpoint.port(), newPool.acquire().socket().getPort());
         }
     }
 

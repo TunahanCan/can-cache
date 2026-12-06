@@ -3,9 +3,11 @@ package com.cancache.agent.config;
 import com.cancache.agent.cluster.ClusterClient;
 import com.cancache.agent.cluster.ClusterState;
 import com.cancache.agent.cluster.ConsistentHashRing;
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.HashFn;
 import com.cancache.agent.cluster.HintedHandoffService;
 import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.QuorumPolicy;
 import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.cluster.coordination.CoordinationService;
 import com.cancache.agent.codec.StringCodec;
@@ -24,7 +26,10 @@ import jakarta.enterprise.inject.Produces;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -137,6 +142,11 @@ public class AppConfig {
             }
 
             @Override
+            public boolean replayLegacyDelete(String k) {
+                return engine.deleteLegacy(k);
+            }
+
+            @Override
             public boolean compareAndSwap(String k, String v, long expectedCas, Duration ttl) {
                 return engine.compareAndSwap(k, v, expectedCas, ttl);
             }
@@ -144,6 +154,11 @@ public class AppConfig {
             @Override
             public void clear() {
                 engine.clear();
+            }
+
+            @Override
+            public void installFlush(FlushState.Snapshot snapshot) {
+                engine.flushState().merge(snapshot);
             }
 
             @Override
@@ -162,12 +177,13 @@ public class AppConfig {
 
     @Produces
     @Singleton
-    public HintedHandoffService hintedHandoffService(MetricsRegistry metrics, MeterRegistry meterRegistry)
+    public HintedHandoffService hintedHandoffService(MetricsRegistry metrics, MeterRegistry meterRegistry,
+                                                    CacheEngine<String, String> engine)
     {
         var limits = properties.cluster().hintedHandoff();
         return new HintedHandoffService(metrics, new HintedHandoffService.Settings(
                 limits.maxHintsPerNode(), limits.maxHints(), limits.maxBytesPerNode(), limits.maxBytes(),
-                limits.maxNodes(), limits.maxAge()), meterRegistry);
+                limits.maxNodes(), limits.maxAge()), meterRegistry, engine.flushState());
     }
 
     @Produces
@@ -177,13 +193,31 @@ public class AppConfig {
             ConsistentHashRing<Node<String, String>> ring,
             CoordinationService coordinationService,
             HintedHandoffService hintedHandoffService,
-            MetricsRegistry metrics
+            MetricsRegistry metrics,
+            Node<String, String> localNode
     ) {
         var readRepair = properties.cluster().readRepair();
-        return new ClusterClient(ring, properties.cluster().replicationFactor(), StringCodec.UTF8,
+        var cluster = properties.cluster();
+        return new ClusterClient(ring, cluster.replicationFactor(), StringCodec.UTF8,
                 hintedHandoffService, metrics, new ClusterClient.ReadRepairSettings(
                 readRepair.enabled(), readRepair.mode(), readRepair.async(), readRepair.quorumPolicy(),
-                readRepair.maxThreads(), readRepair.queueCapacity(), readRepair.rateLimitPerSecond()));
+                readRepair.maxThreads(), readRepair.queueCapacity(), readRepair.rateLimitPerSecond()),
+                strictPlacement(cluster, localNode));
+    }
+
+    public static ConsistentHashRing<String> strictPlacement(AppProperties.Cluster cluster, Node<String, String> localNode) {
+        if (cluster.readRepair().quorumPolicy() != QuorumPolicy.STRICT) return null;
+        List<String> members = cluster.strictMembers().orElseGet(() ->
+                cluster.replicationFactor() == 1 ? List.of(localNode.id()) : List.of());
+        if (members.size() < Math.max(1, cluster.replicationFactor())
+                || !members.contains(localNode.id()) || new HashSet<>(members).size() != members.size()
+                || members.stream().anyMatch(String::isBlank)) {
+            throw new IllegalArgumentException("STRICT requires app.cluster.strict-members with unique node IDs, "
+                    + "including the local node and at least replication-factor members");
+        }
+        ConsistentHashRing<String> placement = new ConsistentHashRing<>(Arrays::hashCode, cluster.virtualNodes());
+        for (String id : members) placement.addNode(id, id.getBytes(StandardCharsets.UTF_8));
+        return placement;
     }
 
 }

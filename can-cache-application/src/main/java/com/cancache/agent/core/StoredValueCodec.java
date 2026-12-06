@@ -13,6 +13,9 @@ import java.util.Objects;
  * düzenleyebilir.
  */
 public final class StoredValueCodec {
+    private static final int METADATA_BYTES = 20;
+    /** Number of Base64 bytes that cover the stored value metadata. */
+    public static final int ENCODED_METADATA_BYTES = ((METADATA_BYTES + 2) / 3) * 4;
 
     private StoredValueCodec() {
     }
@@ -21,14 +24,14 @@ public final class StoredValueCodec {
         Objects.requireNonNull(encoded, "encoded");
         try {
             byte[] data = Base64.getDecoder().decode(encoded);
-            if (data.length < 20) {
+            if (data.length < METADATA_BYTES) {
                 return legacy(encoded);
             }
             ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
             long cas = buffer.getLong();
             int flags = buffer.getInt();
             long expireAt = buffer.getLong();
-            byte[] value = new byte[data.length - 20];
+            byte[] value = new byte[data.length - METADATA_BYTES];
             buffer.get(value);
             return new StoredValue(value, flags, cas, expireAt, true);
         } catch (IllegalArgumentException e) {
@@ -38,12 +41,25 @@ public final class StoredValueCodec {
 
     public static String encode(StoredValue value) {
         Objects.requireNonNull(value, "value");
-        ByteBuffer buffer = ByteBuffer.allocate(20 + value.value.length).order(ByteOrder.BIG_ENDIAN);
+        ByteBuffer buffer = ByteBuffer.allocate(METADATA_BYTES + value.value.length).order(ByteOrder.BIG_ENDIAN);
         buffer.putLong(value.cas);
         buffer.putInt(value.flags);
         buffer.putLong(value.expireAt);
         buffer.put(value.value);
         return Base64.getEncoder().encodeToString(buffer.array());
+    }
+
+    /** An expired header is tentative until the rest of its Base64 value is known to be valid. */
+    public static boolean headerIndicatesExpired(String prefix, long now) {
+        if (prefix.length() < ENCODED_METADATA_BYTES - 1) return false;
+        try {
+            byte[] decoded = Base64.getDecoder().decode(prefix.substring(0, Math.min(ENCODED_METADATA_BYTES, prefix.length())));
+            if (decoded.length < METADATA_BYTES) return false;
+            long expireAt = ByteBuffer.wrap(decoded).getLong(Long.BYTES + Integer.BYTES);
+            return expireAt > 0L && expireAt != Long.MAX_VALUE && now >= expireAt;
+        } catch (IllegalArgumentException invalidHeader) {
+            return false;
+        }
     }
 
     private static StoredValue legacy(String raw) {

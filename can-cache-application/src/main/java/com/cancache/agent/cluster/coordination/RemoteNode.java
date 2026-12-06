@@ -1,6 +1,8 @@
 package com.cancache.agent.cluster.coordination;
 
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.Node;
+import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.constants.NodeProtocol;
 import io.vertx.core.Context;
 import io.vertx.core.Promise;
@@ -58,6 +60,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     private final BlockingQueue<PooledConnection> pool;
     private final Set<PooledConnection> allConnections = ConcurrentHashMap.newKeySet();
     private final AtomicInteger openConnections = new AtomicInteger();
+    private final Object poolMonitor = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ExecutorService requestExecutor;
 
@@ -184,6 +187,17 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     }
 
     @Override
+    public boolean replayLegacyDelete(String key)
+    {
+        String current = get(key);
+        if (current == null) return false;
+        ReplicaRecord previous = ReplicaRecord.decode(current);
+        if (previous != null && !previous.generation().equals(FlushState.Generation.INITIAL)) return false;
+        String tombstone = ReplicaRecord.create(null, null, previous == null ? 0 : previous.revision()).encode();
+        return compareAndSet(key, current, tombstone, null);
+    }
+
+    @Override
     public boolean compareAndSwap(String key, String value, long expectedCas, Duration ttl)
     {
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
@@ -206,6 +220,14 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     {
         Buffer request = Buffer.buffer(1)
                 .appendByte(NodeProtocol.CMD_CLEAR);
+        execute(connection -> send(connection, request, new ClearResponseParser()));
+    }
+
+    @Override
+    public void installFlush(FlushState.Snapshot snapshot)
+    {
+        Buffer request = Buffer.buffer(1 + FlushState.WIRE_BYTES)
+                .appendByte(NodeProtocol.CMD_INSTALL_FLUSH).appendBytes(snapshot.bytes());
         execute(connection -> send(connection, request, new ClearResponseParser()));
     }
 
@@ -324,53 +346,46 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
 
     private PooledConnection acquireConnection() throws IOException
     {
-        long startTime = System.nanoTime();
-        while (true) {
-            if (closed.get()) {
-                throw new IOException("Remote node is closed");
-            }
-            PooledConnection pooled = pool.poll();
-            if (pooled != null) {
-                if (!pooled.closed) {
-                    pooled.socket.resume();
-                    return pooled;
+        long deadline = System.nanoTime() + requestTimeoutNanos;
+        PooledConnection pooled;
+        synchronized (poolMonitor) {
+            while (true) {
+                if (closed.get()) {
+                    throw new IOException("Remote node is closed");
                 }
-                continue;
-            }
-
-            int current = openConnections.get();
-            if (current < maxPoolSize) {
-                if (openConnections.compareAndSet(current, current + 1)) {
-                    try {
-                        return createConnection();
-                    } catch (IOException | RuntimeException | Error e) {
-                        openConnections.decrementAndGet();
-                        throw e;
-                    }
+                pooled = pool.poll();
+                if (pooled != null) break;
+                if (openConnections.get() < maxPoolSize) {
+                    openConnections.incrementAndGet();
+                    break;
                 }
-                continue;
-            }
-
-            long elapsed = System.nanoTime() - startTime;
-            long remaining = requestTimeoutNanos - elapsed;
-            if (remaining <= 0L) {
-                throw new IOException("Timeout acquiring pooled connection");
-            }
-            long waitMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining));
-            try {
-                pooled = pool.poll(waitMillis, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while waiting for pooled connection", e);
-            }
-            if (pooled == null) {
-                throw new IOException("Timeout acquiring pooled connection");
-            }
-            if (!pooled.closed) {
-                pooled.socket.resume();
-                return pooled;
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    throw new IOException("Timeout acquiring pooled connection");
+                }
+                try {
+                    TimeUnit.NANOSECONDS.timedWait(poolMonitor, remaining);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for pooled connection", e);
+                }
             }
         }
+        if (pooled != null) {
+            pooled.socket.resume();
+            return pooled;
+        }
+        try {
+            pooled = createConnection();
+        } catch (IOException | RuntimeException | Error e) {
+            connectionSlotReleased();
+            throw e;
+        }
+        if (closed.get()) {
+            discard(pooled);
+            throw new IOException("Remote node is closed");
+        }
+        return pooled;
     }
 
     private PooledConnection createConnection() throws IOException
@@ -410,16 +425,26 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         socket.handler(null);
         socket.exceptionHandler(null);
         socket.closeHandler(v -> {
-            connection.closed = true;
-            pool.remove(connection);
-            allConnections.remove(connection);
+            synchronized (poolMonitor) {
+                connection.closed = true;
+                pool.remove(connection);
+                allConnections.remove(connection);
+                connectionSlotReleased();
+            }
             Promise<?> pending = connection.clearInFlight();
             if (pending != null) {
                 pending.tryFail(new IOException("Connection closed"));
             }
-            openConnections.decrementAndGet();
         });
         return connection;
+    }
+
+    private void connectionSlotReleased()
+    {
+        synchronized (poolMonitor) {
+            openConnections.decrementAndGet();
+            poolMonitor.notifyAll();
+        }
     }
 
     private static void cancelConnection(CompletableFuture<NetSocket> future)
@@ -437,14 +462,14 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
             return;
         }
         connection.clearInFlight();
-        if (closed.get() || connection.closed) {
-            discard(connection);
-            return;
-        }
         connection.socket.pause();
-        if (!pool.offer(connection)) {
-            discard(connection);
+        synchronized (poolMonitor) {
+            if (!closed.get() && !connection.closed && pool.offer(connection)) {
+                poolMonitor.notifyAll();
+                return;
+            }
         }
+        discard(connection);
     }
 
     private void discard(PooledConnection connection)
@@ -456,16 +481,17 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         if (pending != null) {
             pending.tryFail(new IOException("Connection discarded"));
         }
-        pool.remove(connection);
-        allConnections.remove(connection);
-        if (!connection.closed) {
+        synchronized (poolMonitor) {
+            pool.remove(connection);
+            allConnections.remove(connection);
+            if (connection.closed) return;
             connection.closed = true;
-            try {
-                connection.socket.close();
-            } catch (Exception e) {
-                if (LOG.isDebugEnabled()) {
-                    LOG.debugf(e, "Failed to close socket for remote node %s at %s:%d", id, host, port);
-                }
+        }
+        try {
+            connection.socket.close();
+        } catch (Exception e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debugf(e, "Failed to close socket for remote node %s at %s:%d", id, host, port);
             }
         }
     }
@@ -575,6 +601,9 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
     {
         if (!closed.compareAndSet(false, true)) {
             return;
+        }
+        synchronized (poolMonitor) {
+            poolMonitor.notifyAll();
         }
         PooledConnection pooled;
         while ((pooled = pool.poll()) != null) {
@@ -703,7 +732,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         @Override
         protected void parse() throws IOException
         {
-            if (!reader.has(1)) {
+            if (reader.has(1)) {
                 return;
             }
             byte response = reader.readByte();
@@ -724,7 +753,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
         @Override
         protected void parse() throws IOException
         {
-            if (!reader.has(1)) {
+            if (reader.has(1)) {
                 return;
             }
             byte response = reader.readByte();
@@ -754,7 +783,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
             while (!complete) {
                 switch (state) {
                     case STATUS -> {
-                        if (!reader.has(1)) {
+                        if (reader.has(1)) {
                             return;
                         }
                         byte response = reader.readByte();
@@ -769,7 +798,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
                         state = State.LENGTH;
                     }
                     case LENGTH -> {
-                        if (!reader.has(4)) {
+                        if (reader.has(4)) {
                             return;
                         }
                         valueLength = reader.readInt();
@@ -777,7 +806,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
                         state = State.VALUE;
                     }
                     case VALUE -> {
-                        if (!reader.has(valueLength)) {
+                        if (reader.has(valueLength)) {
                             return;
                         }
                         byte[] valueBytes = reader.readBytes(valueLength);
@@ -812,7 +841,7 @@ public final class RemoteNode implements Node<String, String>, AutoCloseable
 
         boolean has(int bytes)
         {
-            return buffer.length() - readIndex >= bytes;
+            return buffer.length() - readIndex < bytes;
         }
 
         byte readByte()

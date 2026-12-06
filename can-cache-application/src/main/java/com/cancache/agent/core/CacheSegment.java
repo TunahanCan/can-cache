@@ -4,12 +4,14 @@ import com.cancache.agent.core.model.CacheValue;
 import com.cancache.agent.core.model.CasDecision;
 import com.cancache.agent.core.model.CasResult;
 
-import java.util.Iterator;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.Predicate;
 
 /**
  * Önbellek kapasitesini parçalara ayırarak eşzamanlı erişimi azaltan segment
@@ -25,10 +27,11 @@ final class CacheSegment<K>
             new LinkedHashMap<>(16, 0.75f, true);
     private final ExpirationIndex<K> expirations = new ExpirationIndex<>();
     private final EvictionPolicy<K> policy;
-    private final CacheEngine.RemovalListener<K> removalListener;
+    enum Removal { EXPLICIT, EVICTION, EXPIRATION, FLUSH }
 
-    CacheSegment(int capacity, EvictionPolicy<K> policy, CacheEngine.RemovalListener<K> removalListener)
-    {
+    private final BiConsumer<K, Removal> removalListener;
+
+    CacheSegment(int capacity, EvictionPolicy<K> policy, BiConsumer<K, Removal> removalListener) {
         this.capacity = capacity;
         this.policy = Objects.requireNonNull(policy);
         this.removalListener = removalListener;
@@ -43,96 +46,94 @@ final class CacheSegment<K>
         }
         finally { lock.unlock(); }
     }
-    boolean put(K key, CacheValue v) {
-        return putInternal(key, v, false);
+    boolean put(K key, CacheValue value) {
+        return putInternal(key, value, false, null);
     }
 
-    boolean putForce(K key, CacheValue v) {
-        return putInternal(key, v, true);
+    boolean putForce(K key, CacheValue value) {
+        return putInternal(key, value, true, null);
     }
 
-    boolean putIf(K key, CacheValue value, java.util.function.Predicate<CacheValue> predicate) {
+    boolean putForceIf(K key, CacheValue value, Predicate<CacheValue> predicate) {
+        return putInternal(key, value, true, predicate);
+    }
+
+    boolean putIf(K key, CacheValue value, Predicate<CacheValue> predicate) {
+        return putInternal(key, value, false, predicate);
+    }
+
+    private boolean putInternal(K key, CacheValue value, boolean force, Predicate<CacheValue> predicate) {
+        K evicted = null;
         lock.lock();
         try {
             CacheValue existing = map.get(key);
-            if (!predicate.test(existing)) return false;
-            return putInternal(key, value, false);
-        } finally { lock.unlock(); }
-    }
-
-    private boolean putInternal(K key, CacheValue v, boolean force) {
-        lock.lock();
-        try {
-            CacheValue existing = map.get(key);
+            if (predicate != null && !predicate.test(existing)) return false;
             policy.recordAccess(key);
-            if (existing != null) {
-                map.put(key, v);
-                expirations.update(key, v.expireAtMillis());
-                return true;
-            }
-
-            if (!force) {
-                EvictionPolicy.AdmissionDecision<K> decision = policy.admit(key, map, capacity);
-                if (!decision.shouldAdmit()) {
-                    return false;
+            if (existing == null) {
+                K victim;
+                if (force) {
+                    victim = map.size() >= capacity ? map.firstEntry().getKey() : null;
+                } else {
+                    EvictionPolicy.AdmissionDecision<K> decision = policy.admit(key, map, capacity);
+                    if (!decision.shouldAdmit()) return false;
+                    victim = decision.evictKey();
                 }
-                K victim = decision.evictKey();
-                if (victim != null && map.remove(victim) != null) {
-                    expirations.remove(victim);
-                    policy.onRemove(victim);
-                    notifyRemoval(victim);
-                }
-            } else {
-                while (map.size() >= capacity) {
-                    Iterator<Map.Entry<K, CacheValue>> it = map.entrySet().iterator();
-                    if (!it.hasNext()) {
-                        break;
-                    }
-                    K victim = it.next().getKey();
-                    it.remove();
-                    expirations.remove(victim);
-                    policy.onRemove(victim);
-                    notifyRemoval(victim);
-                }
+                if (victim != null && removeLocked(victim) != null) evicted = victim;
             }
-
-            map.put(key, v);
-            expirations.update(key, v.expireAtMillis());
-            return true;
-        } finally { lock.unlock(); }
-    }
-    CacheValue remove(K key) {
-        lock.lock();
-        try {
-            CacheValue removed = map.remove(key);
-            if (removed != null) {
-                expirations.remove(key);
-                policy.onRemove(key);
-                notifyRemoval(key);
-            }
-            return removed;
-        }
-        finally { lock.unlock(); }
-    }
-
-    boolean removeIfMatches(K key, long expireAtMillis) {
-        lock.lock();
-        try {
-            CacheValue existing = map.get(key);
-            if (existing == null || existing.expireAtMillis() != expireAtMillis) {
-                return false;
-            }
-            map.remove(key);
-            expirations.remove(key);
-            policy.onRemove(key);
-            notifyRemoval(key);
-            return true;
+            map.put(key, value);
+            expirations.update(key, value.expireAtMillis());
         } finally {
             lock.unlock();
         }
+        if (evicted != null) notifyRemoval(evicted, Removal.EVICTION);
+        return true;
+    }
+
+    CacheValue remove(K key) {
+        CacheValue removed;
+        lock.lock();
+        try {
+            removed = removeLocked(key);
+        } finally {
+            lock.unlock();
+        }
+        if (removed != null) notifyRemoval(key, Removal.EXPLICIT);
+        return removed;
+    }
+
+    boolean removeIfMatches(K key, long expireAtMillis) {
+        return removeMatching(key, existing -> existing.expireAtMillis() == expireAtMillis, Removal.EXPIRATION);
+    }
+
+    boolean removeExpired(K key, CacheValue observed) {
+        return removeMatching(key, existing -> existing == observed, Removal.EXPIRATION);
+    }
+
+    boolean removeMatching(K key, Predicate<CacheValue> predicate, Removal reason) {
+        lock.lock();
+        try {
+            CacheValue existing = map.get(key);
+            if (existing == null || !predicate.test(existing)) return false;
+            removeLocked(key);
+        } finally {
+            lock.unlock();
+        }
+        notifyRemoval(key, reason);
+        return true;
+    }
+
+    private CacheValue removeLocked(K key) {
+        CacheValue removed = map.remove(key);
+        if (removed != null) {
+            expirations.remove(key);
+            policy.onRemove(key);
+        }
+        return removed;
     }
 
     CasResult compareAndSwap(K key, java.util.function.Function<CacheValue, CasDecision> decisionFn) {
+        boolean notify = false;
+        CasResult result;
         lock.lock();
         try {
             CacheValue existing = map.get(key);
@@ -144,26 +145,34 @@ final class CacheSegment<K>
                 policy.recordAccess(key);
             }
             if (decision.removeExisting() && existing != null) {
-                if (map.remove(key) != null) {
-                    expirations.remove(key);
-                    policy.onRemove(key);
-                    if (decision.notifyRemoval()) {
-                        notifyRemoval(key);
-                    }
-                }
-                existing = null;
+                notify = removeLocked(key) != null && decision.notifyRemoval();
             }
             if (decision.success() && decision.newValue() != null) {
                 map.put(key, decision.newValue());
                 expirations.update(key, decision.newValue().expireAtMillis());
             }
-            return new CasResult(decision.success(), decision.newValue());
+            result = new CasResult(decision.success(), decision.newValue());
         } finally {
             lock.unlock();
         }
+        if (notify) notifyRemoval(key, Removal.EXPIRATION);
+        return result;
     }
     int size() {
         lock.lock(); try { return map.size(); } finally { lock.unlock(); }
+    }
+
+    int countMatching(Predicate<CacheValue> predicate) {
+        lock.lock();
+        try {
+            int count = 0;
+            for (CacheValue value : map.values()) {
+                if (predicate.test(value)) count++;
+            }
+            return count;
+        } finally {
+            lock.unlock();
+        }
     }
 
     int expirationEntryCount() {
@@ -171,23 +180,39 @@ final class CacheSegment<K>
     }
 
     int expireEntries(long now) {
+        List<K> removed = new ArrayList<>();
         lock.lock();
         try {
-            int removed = 0;
             K key;
             while ((key = expirations.pollExpired(now)) != null) {
-                if (map.remove(key) != null) {
-                    policy.onRemove(key);
-                    removed++;
-                    // The deadline is already removed, so a listener may safely
-                    // reinsert this key without the old expiry deleting it.
-                    notifyRemoval(key);
-                }
+                if (removeLocked(key) != null) removed.add(key);
             }
-            return removed;
         } finally {
             lock.unlock();
         }
+        removed.forEach(key -> notifyRemoval(key, Removal.EXPIRATION));
+        return removed.size();
+    }
+
+    void removeFlushed(Predicate<CacheValue> stale) {
+        List<K> removed = new ArrayList<>();
+        lock.lock();
+        try {
+            var iterator = map.entrySet().iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                if (stale.test(entry.getValue())) {
+                    K key = entry.getKey();
+                    iterator.remove();
+                    expirations.remove(key);
+                    policy.onRemove(key);
+                    removed.add(key);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        removed.forEach(key -> notifyRemoval(key, Removal.FLUSH));
     }
 
     void forEach(BiConsumer<K, CacheValue> consumer) {
@@ -201,10 +226,8 @@ final class CacheSegment<K>
         snapshot.forEach(consumer);
     }
 
-    private void notifyRemoval(K key) {
-        if (removalListener != null) {
-            removalListener.onRemoval(key);
-        }
+    private void notifyRemoval(K key, Removal reason) {
+        if (removalListener != null) removalListener.accept(key, reason);
     }
 
     void clear() {

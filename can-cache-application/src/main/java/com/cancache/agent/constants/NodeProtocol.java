@@ -24,6 +24,9 @@ public interface NodeProtocol
     // 'C' komutu, node üzerindeki tüm veriyi CLEAR işlemi ile temizler.
      byte CMD_CLEAR = 'C';
 
+    // Generation-aware flush state, fixed-width FlushState.WIRE_BYTES payload.
+    byte CMD_INSTALL_FLUSH = 'F';
+
     // 'J' komutu, yeni bir node'un kümeye JOIN el sıkışmasını başlatmasını sağlar.
     byte CMD_JOIN = 'J';
 

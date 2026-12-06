@@ -3,9 +3,11 @@ package com.cancache.agent.cluster.coordination;
 import com.cancache.agent.cluster.AntiEntropyRepairer;
 import com.cancache.agent.cluster.ClusterState;
 import com.cancache.agent.cluster.ConsistentHashRing;
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.HintedHandoffService;
 import com.cancache.agent.cluster.Node;
 import com.cancache.agent.cluster.coordination.SocketConnectionPool.PooledSocket;
+import com.cancache.agent.config.AppConfig;
 import com.cancache.agent.config.AppProperties;
 import com.cancache.agent.constants.NodeProtocol;
 import com.cancache.agent.core.CacheEngine;
@@ -59,6 +61,8 @@ public class CoordinationService implements AutoCloseable {
     private final AppProperties.Replication replicationConfig;
     private final AppProperties.Network networkConfig;
     private final int replicationFactor;
+    private final ConsistentHashRing<String> fixedPlacement;
+    private final Set<String> configuredMembers;
     private final long hintReplayIntervalMillis;
     private final long antiEntropyIntervalMillis;
     private final int remoteNodePoolSize;
@@ -103,6 +107,8 @@ public class CoordinationService implements AutoCloseable {
         this.replicationConfig = cluster.replication();
         this.networkConfig = properties.network();
         this.replicationFactor = Math.max(1, cluster.replicationFactor());
+        this.fixedPlacement = AppConfig.strictPlacement(cluster, localNode);
+        this.configuredMembers = fixedPlacement == null ? Set.of() : Set.copyOf(fixedPlacement.nodes());
         var coordination = cluster.coordination();
         this.hintReplayIntervalMillis = Math.max(0L, coordination.hintReplayIntervalMillis());
         this.antiEntropyIntervalMillis = Math.max(0L, coordination.antiEntropyIntervalMillis());
@@ -128,7 +134,7 @@ public class CoordinationService implements AutoCloseable {
         this.clientPort = Math.max(1, networkConfig.port());
         this.clientAdvertisedHost = resolveClientAdvertisedHost();
         this.antiEntropyRepairer = new AntiEntropyRepairer(ring, localNode, localEngine, this.replicationFactor, metrics,
-                coordination.antiEntropyMaxRepairsPerRun(), coordination.antiEntropyRepairRatePerSecond());
+                coordination.antiEntropyMaxRepairsPerRun(), coordination.antiEntropyRepairRatePerSecond(), fixedPlacement);
     }
 
     @PostConstruct
@@ -260,7 +266,7 @@ public class CoordinationService implements AutoCloseable {
     private void handlePacket(byte[] data, int length)
     {
         String message = new String(data, 0, length, StandardCharsets.UTF_8);
-        String[] parts = message.split("\\|");
+        String[] parts = message.split("\\|", -1);
         if (parts.length < 4 || !Objects.equals(parts[0], networkConfig.agreementPackMessage())) {
             return;
         }
@@ -287,9 +293,21 @@ public class CoordinationService implements AutoCloseable {
             }
         }
 
+        if (nodeId.isBlank() || host.isBlank() || port < 1 || port > 65535) {
+            return;
+        }
+
+        FlushState.Snapshot remoteFlush;
+        try {
+            remoteFlush = parts.length >= 8 ? FlushState.Snapshot.decode(parts[7]) : FlushState.Snapshot.EMPTY;
+        } catch (IllegalArgumentException invalidFlush) {
+            LOG.debugf("Ignoring coordination packet with invalid flush state from %s", nodeId);
+            return;
+        }
+
         try {
             final long lambdaRemoteEpoch = remoteEpoch;
-            taskExecutor.execute(() -> processMembershipPacket(nodeId, host, port, lambdaRemoteEpoch));
+            taskExecutor.execute(() -> processMembershipPacket(nodeId, host, port, lambdaRemoteEpoch, remoteFlush));
         } catch (RejectedExecutionException e) {
             if (running) {
                 LOG.debugf("Coordination task rejected for %s:%d", nodeId, port);
@@ -297,131 +315,112 @@ public class CoordinationService implements AutoCloseable {
         }
     }
 
-    private void processMembershipPacket(String nodeId, String host, int port, long remoteEpoch) {
-        if (!running) {
-            return;
-        }
-
-        long now = System.currentTimeMillis();
-        byte[] idBytes = nodeId.getBytes(StandardCharsets.UTF_8);
-        boolean handshakeRequired;
-        boolean shouldReplayHints = false;
-        RemoteNode replayTarget = null;
-        RemoteMember replayMember = null;
-        RemoteNode pendingRemoval = null;
-        RemoteMember bootstrapRetry = null;
-
+    void processMembershipPacket(String nodeId, String host, int port, long remoteEpoch,
+                                 FlushState.Snapshot remoteFlush) {
+        if (fixedPlacement != null && !configuredMembers.contains(nodeId)) return;
+        RemoteMember observed;
+        boolean knownEndpoint;
+        boolean replayHints = false;
         synchronized (membershipLock) {
-            RemoteMember existing = members.get(nodeId);
-            if (existing == null) {
-                handshakeRequired = true;
-            } else if (!existing.matches(host, port)) {
-                handshakeRequired = true;
-                pendingRemoval = existing.node();
-                if (pendingRemoval != null) {
-                    ring.removeNode(pendingRemoval, existing.idBytes());
-                }
-                existing.resetBootstrap();
-            } else {
-                handshakeRequired = false;
-                bootstrapRetry = existing;
-                existing.updateLastSeen(now, remoteEpoch);
+            if (!running) return;
+            observed = members.get(nodeId);
+            knownEndpoint = observed != null && observed.matches(host, port);
+            if (knownEndpoint) {
+                localEngine.flushState().merge(remoteFlush);
+                long now = System.currentTimeMillis();
+                observed.updateLastSeen(now);
                 clusterState.observeEpoch(remoteEpoch);
-                if (existing.shouldReplayHints(now, hintReplayIntervalMillis)) {
-                    shouldReplayHints = true;
-                    replayTarget = existing.node();
-                    replayMember = existing;
+                replayHints = observed.shouldReplayHints(now, hintReplayIntervalMillis);
+            }
+        }
+        if (knownEndpoint) {
+            FlushState.Snapshot localFlush = localEngine.flushState().snapshot();
+            if (isCurrent(observed) && (localFlush.active().compareTo(remoteFlush.active()) > 0
+                    || localFlush.latest().compareTo(remoteFlush.latest()) > 0)) {
+                try {
+                    observed.node().installFlush(localFlush);
+                } catch (RuntimeException e) {
+                    if (isCurrent(observed)) LOG.debugf(e, "Could not update flush state for %s", observed.hostPort());
+                    return;
                 }
             }
+            synchroniseMember(observed, replayHints);
+            return;
         }
 
-        if (!handshakeRequired) {
-            // Failed snapshots are retried on a later heartbeat. The member's
-            // bootstrap guard prevents concurrent or already completed copies.
-            bootstrapFrom(bootstrapRetry);
-            if (shouldReplayHints && replayTarget != null) {
-                hintedHandoffService.replay(nodeId, replayTarget);
-                replayMember.markHintReplayed(System.currentTimeMillis());
+        SocketConnectionPool candidatePool = null;
+        RemoteNode candidateNode = null;
+        boolean adopted = false;
+        try {
+            candidatePool = connectionPoolManager.open(host, port);
+            JoinHandshakeResult join = performJoinHandshake(nodeId, candidatePool);
+            if (join == null || !join.accepted()) return;
+
+            synchronized (membershipLock) {
+                if (!running || members.get(nodeId) != observed) return;
+                localEngine.flushState().merge(remoteFlush);
             }
-            return;
-        }
+            candidateNode = newRemoteNode(nodeId, host, port);
+            FlushState.Snapshot installed = localEngine.flushState().snapshot();
+            if (!installed.isEmpty()) {
+                candidateNode.installFlush(installed);
+            }
 
-        JoinHandshakeResult join = performJoinHandshake(nodeId, host, port);
-        if (join == null || !join.accepted()) {
-            return;
-        }
+            RemoteMember replacement;
+            synchronized (membershipLock) {
+                if (!running || members.get(nodeId) != observed) return;
+                synchronized (ring) {
+                    // A concurrent flush captures the ring under this same lock.
+                    if (!installed.equals(localEngine.flushState().snapshot())) return;
+                    boolean bootstrap = join.epoch() >= clusterState.currentEpoch();
+                    clusterState.bumpEpoch();
+                    clusterState.observeEpoch(join.epoch());
 
-        RemoteMember memberForBootstrap = null;
-        RemoteNode previousNode = pendingRemoval;
-        boolean runBootstrap = false;
-        long updateTime = System.currentTimeMillis();
-
-        synchronized (membershipLock) {
-            RemoteMember current = members.get(nodeId);
-            if (current == null) {
-                long previousEpoch = clusterState.currentEpoch();
-                runBootstrap = join.epoch() >= previousEpoch;
-                clusterState.bumpEpoch();
-                clusterState.observeEpoch(join.epoch());
-
-                RemoteNode remoteNode = newRemoteNode(nodeId, host, port);
-                RemoteMember newMember = new RemoteMember(remoteNode, idBytes, host, port, updateTime, join.epoch());
-                if (!runBootstrap) newMember.completeBootstrap(true);
-                members.put(nodeId, newMember);
-                ring.addNode(remoteNode, idBytes);
-                LOG.infof("Discovered new cluster member %s at %s:%d", nodeId, host, port);
-
-                memberForBootstrap = newMember;
-                shouldReplayHints = true;
-                replayTarget = remoteNode;
-                replayMember = newMember;
-            } else if (!current.matches(host, port)) {
-                long previousEpoch = clusterState.currentEpoch();
-                runBootstrap = join.epoch() >= previousEpoch;
-                clusterState.bumpEpoch();
-                clusterState.observeEpoch(join.epoch());
-
-                RemoteNode remoteNode = newRemoteNode(nodeId, host, port);
-                previousNode = current.node();
-                current.replace(remoteNode, idBytes, host, port, updateTime, join.epoch());
-                if (!runBootstrap) current.completeBootstrap(true);
-                ring.addNode(remoteNode, idBytes);
+                    byte[] idBytes = nodeId.getBytes(StandardCharsets.UTF_8);
+                    replacement = new RemoteMember(candidateNode, idBytes, candidatePool, System.currentTimeMillis());
+                    if (!bootstrap) replacement.completeBootstrap(true);
+                    members.put(nodeId, replacement);
+                    // Adding the same ID replaces its virtual nodes in one ring operation.
+                    ring.addNode(candidateNode, idBytes);
+                    adopted = true;
+                }
+            }
+            if (observed != null) {
+                closeMember(observed);
                 LOG.infof("Cluster member %s moved to %s:%d", nodeId, host, port);
-
-                memberForBootstrap = current;
-                shouldReplayHints = true;
-                replayTarget = remoteNode;
-                replayMember = current;
             } else {
-                current.updateLastSeen(updateTime, remoteEpoch);
-                clusterState.observeEpoch(remoteEpoch);
-                if (current.shouldReplayHints(updateTime, hintReplayIntervalMillis)) {
-                    shouldReplayHints = true;
-                    replayTarget = current.node();
-                    replayMember = current;
-                }
+                LOG.infof("Discovered new cluster member %s at %s:%d", nodeId, host, port);
             }
-        }
-
-        if (memberForBootstrap != null && runBootstrap) {
-            bootstrapFrom(memberForBootstrap);
-        }
-
-        if (shouldReplayHints && replayTarget != null) {
-            hintedHandoffService.replay(nodeId, replayTarget);
-            replayMember.markHintReplayed(System.currentTimeMillis());
-        }
-
-        if (previousNode != null) {
-            closeRemoteNode(previousNode);
+            synchroniseMember(replacement, true);
+        } catch (IOException | RuntimeException e) {
+            if (running) LOG.warnf(e, "Failed to synchronise cluster member %s at %s:%d", nodeId, host, port);
+        } finally {
+            if (!adopted) {
+                if (candidatePool != null) connectionPoolManager.retire(candidatePool);
+                closeRemoteNode(candidateNode);
+            }
         }
     }
 
-    private JoinHandshakeResult performJoinHandshake(String nodeId, String host, int port) {
+    private boolean isCurrent(RemoteMember member) {
+        return running && members.get(member.node().id()) == member;
+    }
+
+    private void synchroniseMember(RemoteMember member, boolean replayHints) {
+        bootstrapFrom(member);
+        if (replayHints && isCurrent(member)) {
+            hintedHandoffService.replay(member.node().id(), member.node());
+            member.markHintReplayed(System.currentTimeMillis());
+        }
+    }
+
+    private JoinHandshakeResult performJoinHandshake(String nodeId, SocketConnectionPool pool) {
+        String host = pool.getHost();
+        int port = pool.getPort();
         PooledSocket pooledSocket = null;
         boolean success = false;
         try {
-            pooledSocket = connectionPoolManager.acquire(host, port);
+            pooledSocket = pool.acquire();
             var out = pooledSocket.out();
             var in = pooledSocket.in();
 
@@ -460,23 +459,23 @@ public class CoordinationService implements AutoCloseable {
         } finally {
             if (pooledSocket != null) {
                 if (success) {
-                    connectionPoolManager.release(host, port, pooledSocket);
+                    pool.release(pooledSocket);
                 } else {
-                    connectionPoolManager.discard(host, port, pooledSocket);
+                    pool.discard(pooledSocket);
                 }
             }
         }
     }
 
     private void bootstrapFrom(RemoteMember member) {
-        if (!member.tryStartBootstrap()) {
+        if (!isCurrent(member) || !member.tryStartBootstrap()) {
             return;
         }
 
         boolean success = false;
         PooledSocket pooledSocket = null;
         try {
-            pooledSocket = connectionPoolManager.acquire(member.host(), member.port());
+            pooledSocket = member.pool().acquire();
             var out = pooledSocket.out();
             var in = pooledSocket.in();
 
@@ -510,9 +509,6 @@ public class CoordinationService implements AutoCloseable {
                 if (expireAt > 0L && expireAt <= now) continue;
 
                 String key = new String(keyBytes, StandardCharsets.UTF_8);
-                if (!replicatesToLocalNode(key)) {
-                    continue;
-                }
                 String value = new String(valueBytes, StandardCharsets.UTF_8);
 
                 Duration ttl = null;
@@ -523,17 +519,24 @@ public class CoordinationService implements AutoCloseable {
                     }
                     ttl = Duration.ofMillis(ttlMillis);
                 }
-                localNode.apply(key, value, ttl);
+                synchronized (membershipLock) {
+                    if (!isCurrent(member)) return;
+                    if (replicatesToLocalNode(key)) {
+                        localNode.apply(key, value, ttl);
+                    }
+                }
             }
             success = true;
         } catch (IOException e) {
-            LOG.warnf(e, "Failed to synchronise data from %s", member.hostPort());
+            if (isCurrent(member)) {
+                LOG.warnf(e, "Failed to synchronise data from %s", member.hostPort());
+            }
         } finally {
             if (pooledSocket != null) {
                 if (success) {
-                    connectionPoolManager.release(member.host(), member.port(), pooledSocket);
+                    member.pool().release(pooledSocket);
                 } else {
-                    connectionPoolManager.discard(member.host(), member.port(), pooledSocket);
+                    member.pool().discard(pooledSocket);
                 }
             }
             member.completeBootstrap(success);
@@ -542,8 +545,11 @@ public class CoordinationService implements AutoCloseable {
 
     private boolean replicatesToLocalNode(String key)
     {
-        List<Node<String, String>> replicas =
-                ring.getReplicas(key.getBytes(StandardCharsets.UTF_8), replicationFactor);
+        byte[] encodedKey = key.getBytes(StandardCharsets.UTF_8);
+        if (fixedPlacement != null) {
+            return fixedPlacement.getReplicas(encodedKey, replicationFactor).contains(localNode.id());
+        }
+        List<Node<String, String>> replicas = ring.getReplicas(encodedKey, replicationFactor);
         for (Node<String, String> replica : replicas) {
             if (Objects.equals(replica.id(), localNode.id())) {
                 return true;
@@ -561,7 +567,7 @@ public class CoordinationService implements AutoCloseable {
         PooledSocket pooledSocket = null;
         boolean success = false;
         try {
-            pooledSocket = connectionPoolManager.acquire(member.host(), member.port());
+            pooledSocket = member.pool().acquire();
             var out = pooledSocket.out();
             var in = pooledSocket.in();
 
@@ -574,9 +580,9 @@ public class CoordinationService implements AutoCloseable {
         } finally {
             if (pooledSocket != null) {
                 if (success) {
-                    connectionPoolManager.release(member.host(), member.port(), pooledSocket);
+                    member.pool().release(pooledSocket);
                 } else {
-                    connectionPoolManager.discard(member.host(), member.port(), pooledSocket);
+                    member.pool().discard(pooledSocket);
                 }
             }
         }
@@ -626,17 +632,19 @@ public class CoordinationService implements AutoCloseable {
     }
 
     private void broadcastHeartbeat() {
-        String payload = String.format(networkConfig.agreementPackMessage() + "|%s|%s|%d|%d|%d",
-                localNode.id(), clientAdvertisedHost,
-                replicationConfig.port(), clusterState.currentEpoch(), clientPort);
-
-        byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = heartbeatPayload().getBytes(StandardCharsets.UTF_8);
         DatagramPacket packet = new DatagramPacket(bytes, bytes.length, groupAddress, discoveryConfig.multicastPort());
         try {
             sendSocket.send(packet);
         } catch (IOException e) {
             LOG.warn("Failed to send coordination heartbeat", e);
         }
+    }
+
+    String heartbeatPayload() {
+        return String.format(Locale.ROOT, "%s|%s|%s|%d|%d|%d|%s|%s", networkConfig.agreementPackMessage(),
+                localNode.id(), advertisedHost(), replicationConfig.port(), clusterState.currentEpoch(),
+                clientPort, clientAdvertisedHost, localEngine.flushState().snapshot().encode());
     }
 
     private void pruneDeadMembers() {
@@ -649,7 +657,7 @@ public class CoordinationService implements AutoCloseable {
                 RemoteMember member = entry.getValue();
                 if (now - member.lastSeen() > timeout) {
                     ring.removeNode(member.node(), member.idBytes());
-                    closeRemoteNode(member.node());
+                    closeMember(member);
                     LOG.warnf("Cluster member %s (%s:%d) timed out", entry.getKey(), member.host(), member.port());
                     clusterState.bumpEpoch();
                     return true;
@@ -657,6 +665,7 @@ public class CoordinationService implements AutoCloseable {
                 return false;
             });
         }
+        connectionPoolManager.reapIdleConnections();
     }
 
     private String resolveClientAdvertisedHost() {
@@ -687,10 +696,7 @@ public class CoordinationService implements AutoCloseable {
         cancelTimer(antiEntropyTimerId);
         taskExecutor.shutdownNow();
 
-        // Connection pool'u kapat
-        if (connectionPoolManager != null) {
-            connectionPoolManager.close();
-        }
+        connectionPoolManager.close();
 
         if (listenSocket != null) {
             try {
@@ -712,6 +718,11 @@ public class CoordinationService implements AutoCloseable {
             });
             members.clear();
         }
+    }
+
+    private void closeMember(RemoteMember member) {
+        connectionPoolManager.retire(member.pool());
+        closeRemoteNode(member.node());
     }
 
     private void closeRemoteNode(RemoteNode node) {
@@ -737,23 +748,19 @@ public class CoordinationService implements AutoCloseable {
     }
 
     private static final class RemoteMember {
-        private volatile RemoteNode node;
-        private volatile byte[] idBytes;
-        private volatile String host;
-        private volatile int port;
+        private final RemoteNode node;
+        private final byte[] idBytes;
+        private final SocketConnectionPool pool;
         private volatile long lastSeen;
-        private volatile long epoch;
         private volatile long lastHintReplay;
         private boolean bootstrapped;
         private boolean bootstrapInProgress;
 
-        private RemoteMember(RemoteNode node, byte[] idBytes, String host, int port, long lastSeen, long epoch) {
+        private RemoteMember(RemoteNode node, byte[] idBytes, SocketConnectionPool pool, long lastSeen) {
             this.node = node;
             this.idBytes = idBytes;
-            this.host = host;
-            this.port = port;
+            this.pool = pool;
             this.lastSeen = lastSeen;
-            this.epoch = epoch;
         }
 
         private RemoteNode node() {
@@ -764,38 +771,32 @@ public class CoordinationService implements AutoCloseable {
             return idBytes;
         }
 
+        private SocketConnectionPool pool() {
+            return pool;
+        }
+
         private String host() {
-            return host;
+            return pool.getHost();
         }
 
         private int port() {
-            return port;
+            return pool.getPort();
         }
 
         private String hostPort() {
-            return host + ":" + port;
+            return host() + ":" + port();
         }
 
         private long lastSeen() {
             return lastSeen;
         }
 
-        /**
-         * Returns the last known epoch of this member.
-         * Used for crdt-like conflict resolution during anti-entropy.
-         */
-        @SuppressWarnings("unused")
-        private long epoch() {
-            return epoch;
-        }
-
-        private void updateLastSeen(long value, long newEpoch) {
-            this.lastSeen = value;
-            this.epoch = newEpoch;
+        private void updateLastSeen(long value) {
+            lastSeen = value;
         }
 
         private boolean matches(String host, int port) {
-            return Objects.equals(this.host, host) && this.port == port;
+            return Objects.equals(host(), host) && port() == port;
         }
 
         private boolean tryStartBootstrap() {
@@ -817,13 +818,6 @@ public class CoordinationService implements AutoCloseable {
             }
         }
 
-        private void resetBootstrap() {
-            synchronized (this) {
-                bootstrapped = false;
-                bootstrapInProgress = false;
-            }
-        }
-
         private boolean shouldReplayHints(long now, long interval) {
             if (interval <= 0) {
                 return true;
@@ -835,13 +829,5 @@ public class CoordinationService implements AutoCloseable {
             lastHintReplay = timestamp;
         }
 
-        private void replace(RemoteNode node, byte[] idBytes, String host, int port, long lastSeen, long epoch) {
-            this.node = node;
-            this.idBytes = idBytes;
-            this.host = host;
-            this.port = port;
-            this.lastSeen = lastSeen;
-            this.epoch = epoch;
-        }
     }
 }

@@ -135,7 +135,7 @@ public class CanCacheAgentConnector {
                 break;
             }
 
-            long pauseMillis = Math.min(Math.max(100L, singleAttemptTimeout.toMillis()), remainingMillis);
+            long pauseMillis = Math.clamp(singleAttemptTimeout.toMillis(), Math.min(100L, remainingMillis), remainingMillis);
             try {
                 Thread.sleep(pauseMillis);
             } catch (InterruptedException interruptedException) {

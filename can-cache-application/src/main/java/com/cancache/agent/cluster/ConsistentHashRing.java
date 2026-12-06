@@ -2,6 +2,7 @@ package com.cancache.agent.cluster;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -16,7 +17,7 @@ import java.util.TreeMap;
  */
 public final class ConsistentHashRing<N>
 {
-    private final SortedMap<Integer,N> ring = new TreeMap<>();
+    private final SortedMap<Token, N> ring = new TreeMap<>();
     private final HashFn hash;
     private final int vnodes;
 
@@ -26,29 +27,31 @@ public final class ConsistentHashRing<N>
     }
 
     public synchronized void addNode(N node, byte[] idBytes) {
-        for (int i = 0; i < vnodes; i++)
-            ring.put(hash.hash(join(idBytes, i)), node);
+        byte[] stableId = idBytes.clone();
+        for (int i = 0; i < vnodes; i++) {
+            ring.put(token(stableId, i), node);
+        }
     }
     public synchronized void removeNode(N node, byte[] idBytes) {
-        for (int i = 0; i < vnodes; i++)
-            ring.remove(hash.hash(join(idBytes, i)));
+        for (int i = 0; i < vnodes; i++) {
+            ring.remove(token(idBytes, i), node);
+        }
     }
     public synchronized List<N> getReplicas(byte[] key, int rf)
     {
         var out = new ArrayList<N>(Math.clamp(rf, 0, ring.size()));
         if (rf <= 0 || ring.isEmpty()) return out;
 
-        int h = hash.hash(key);
+        Token start = new Token(hash.hash(key), new byte[0], -1);
         Set<N> unique = new LinkedHashSet<>();
 
-        SortedMap<Integer, N> tail = ring.tailMap(h);
-        for (N node : tail.values()) {
+        for (N node : ring.tailMap(start).values()) {
             unique.add(node);
             if (unique.size() >= rf) break;
         }
 
         if (unique.size() < rf) {
-            for (N node : ring.headMap(h).values()) {
+            for (N node : ring.headMap(start).values()) {
                 unique.add(node);
                 if (unique.size() >= rf) break;
             }
@@ -60,6 +63,20 @@ public final class ConsistentHashRing<N>
 
     public synchronized List<N> nodes() {
         return new ArrayList<>(new LinkedHashSet<>(ring.values()));
+    }
+
+    private Token token(byte[] id, int vnode) {
+        return new Token(hash.hash(join(id, vnode)), id, vnode);
+    }
+
+    private record Token(int position, byte[] id, int vnode) implements Comparable<Token> {
+        @Override
+        public int compareTo(Token other) {
+            int positionOrder = Integer.compare(position, other.position);
+            if (positionOrder != 0) return positionOrder;
+            int idOrder = Arrays.compareUnsigned(id, other.id);
+            return idOrder != 0 ? idOrder : Integer.compare(vnode, other.vnode);
+        }
     }
 
     private static byte[] join(byte[] id, int i){

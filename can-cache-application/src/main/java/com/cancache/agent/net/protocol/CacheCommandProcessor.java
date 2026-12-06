@@ -9,11 +9,9 @@ import io.vertx.core.buffer.Buffer;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Locale;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -24,11 +22,16 @@ public final class CacheCommandProcessor
 {
     private static final byte[] CRLF = new byte[]{'\r', '\n'};
     private static final long THIRTY_DAYS_SECONDS = 60L * 60L * 24L * 30L;
+    private static final long MAX_EXPIRATION_SECONDS = 0xffff_ffffL;
+    private static final int MAX_GET_KEYS = 1024;
+    private static final int MAX_MULTI_GET_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final String GET_END = "END";
     private static final BigInteger MAX_UNSIGNED_64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
     private final ClusterClient clusterClient;
     private final int maxItemSize;
     private final int maxCasRetries;
     private final CommandRegistry commands;
+    private final LongSupplier liveItemCount;
 
     private static final java.security.SecureRandom CAS_RANDOM = new java.security.SecureRandom();
     private final AtomicLong cmdGet = new AtomicLong();
@@ -38,16 +41,21 @@ public final class CacheCommandProcessor
     private final AtomicLong getHits = new AtomicLong();
     private final AtomicLong getMisses = new AtomicLong();
     private final AtomicLong totalItems = new AtomicLong();
-    private final AtomicLong currItems = new AtomicLong();
     private final AtomicLong currConnections = new AtomicLong();
     private final AtomicLong totalConnections = new AtomicLong();
-    private final AtomicLong flushDeadlineMillis = new AtomicLong(0L);
     private final long startTime = System.currentTimeMillis();
 
     public CacheCommandProcessor(ClusterClient clusterClient, int maxItemSize, int maxCasRetries)
     {
+        this(clusterClient, maxItemSize, maxCasRetries, () -> 0L);
+    }
+
+    public CacheCommandProcessor(ClusterClient clusterClient, int maxItemSize, int maxCasRetries,
+                                 LongSupplier liveItemCount)
+    {
         this.clusterClient = Objects.requireNonNull(clusterClient, "clusterClient");
-        this.maxItemSize = Math.min(Integer.MAX_VALUE - CRLF.length, Math.max(1, maxItemSize));
+        this.liveItemCount = Objects.requireNonNull(liveItemCount, "liveItemCount");
+        this.maxItemSize = Math.clamp(maxItemSize, 1, Integer.MAX_VALUE - CRLF.length);
         this.maxCasRetries = Math.max(1, maxCasRetries);
         this.commands = createCommandRegistry();
     }
@@ -63,11 +71,6 @@ public final class CacheCommandProcessor
         currConnections.decrementAndGet();
     }
 
-    public void itemRemoved()
-    {
-        decrementCurrItems();
-    }
-
     public CommandAction parseCommand(String line)
     {
         return commands.parse(line);
@@ -75,17 +78,14 @@ public final class CacheCommandProcessor
 
     private CommandRegistry createCommandRegistry()
     {
-        var registry = CommandRegistry.builder(parts -> new ImmediateCommand(() -> {
-            maybeApplyDelayedFlush();
-            return parts[0].isEmpty() ? CommandResult.continueWithoutResponse()
-                    : handleSimpleLine(CanCachedProtocol.ERROR);
-        }));
+        var registry = CommandRegistry.builder(parts -> new ImmediateCommand(() ->
+                parts[0].isEmpty() ? CommandResult.continueWithoutResponse() : handleSimpleLine(CanCachedProtocol.ERROR)));
         registerStorage(registry, CanCachedProtocol.SET, this::storeSet);
         registerStorage(registry, CanCachedProtocol.ADD, this::storeAdd);
         registerStorage(registry, CanCachedProtocol.REPLACE, this::storeReplace);
-        registerStorage(registry, CanCachedProtocol.APPEND, (pending, value, existing) ->
+        registerStorage(registry, CanCachedProtocol.APPEND, (pending, value, existing, expireAt) ->
                 storeConcatenation(pending, value, existing, false));
-        registerStorage(registry, CanCachedProtocol.PREPEND, (pending, value, existing) ->
+        registerStorage(registry, CanCachedProtocol.PREPEND, (pending, value, existing, expireAt) ->
                 storeConcatenation(pending, value, existing, true));
         registerStorage(registry, CanCachedProtocol.CAS, this::storeCas);
         registry.register(CanCachedProtocol.GET, parts -> new ImmediateCommand(() -> handleGet(parts, false)));
@@ -97,10 +97,7 @@ public final class CacheCommandProcessor
         registry.register(CanCachedProtocol.FLUSH_ALL, parts -> new ImmediateCommand(() -> handleFlushAll(parts)));
         registry.register(CanCachedProtocol.STATS, parts -> new ImmediateCommand(this::handleStats));
         registry.register(CanCachedProtocol.VERSION, parts -> new ImmediateCommand(this::handleVersion));
-        registry.register(CanCachedProtocol.QUIT, parts -> new ImmediateCommand(() -> {
-            maybeApplyDelayedFlush();
-            return CommandResult.terminate();
-        }));
+        registry.register(CanCachedProtocol.QUIT, parts -> new ImmediateCommand(CommandResult::terminate));
         return registry.build();
     }
 
@@ -128,7 +125,7 @@ public final class CacheCommandProcessor
     @FunctionalInterface
     private interface StorageOperation
     {
-        String store(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing);
+        String store(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing, long expireAt);
     }
 
     private CommandAction prepareStorageCommand(String command, String[] parts, StorageOperation operation)
@@ -136,10 +133,10 @@ public final class CacheCommandProcessor
         boolean isCas = CanCachedProtocol.CAS.equals(command);
         int minParts = isCas ? 6 : 5;
         if (parts.length < minParts) {
-            return new ImmediateCommand(() -> {
-                maybeApplyDelayedFlush();
-                return handleSimpleLine("CLIENT_ERROR bad command line format");
-            });
+            // A length field means data may already be in flight even if another field is missing.
+            return new ImmediateCommand(() -> parts.length == 5
+                    ? closeWithError("CLIENT_ERROR bad command line format")
+                    : handleSimpleLine("CLIENT_ERROR bad command line format"));
         }
 
         int flags;
@@ -147,17 +144,14 @@ public final class CacheCommandProcessor
         long bytes;
         long casUnique = 0L;
         try {
-            flags = Integer.parseInt(parts[2]);
-            exptime = Long.parseLong(parts[3]);
+            flags = Integer.parseUnsignedInt(parts[2]);
+            exptime = parseExpirationSeconds(parts[3]);
             bytes = Long.parseLong(parts[4]);
             if (isCas) {
                 casUnique = Long.parseUnsignedLong(parts[5]);
             }
         } catch (NumberFormatException e) {
-            return new ImmediateCommand(() -> {
-                maybeApplyDelayedFlush();
-                return handleSimpleLine("CLIENT_ERROR numeric value expected");
-            });
+            return new ImmediateCommand(() -> closeWithError("CLIENT_ERROR numeric value expected"));
         }
 
         int noreplyIndex = isCas ? 6 : 5;
@@ -166,69 +160,67 @@ public final class CacheCommandProcessor
             if (parts.length == noreplyIndex + 1 && "noreply".equalsIgnoreCase(parts[noreplyIndex])) {
                 noreply = true;
             } else {
-                return new ImmediateCommand(() -> {
-                    maybeApplyDelayedFlush();
-                    return handleSimpleLine("CLIENT_ERROR invalid arguments");
-                });
+                return new ImmediateCommand(() -> closeWithError("CLIENT_ERROR invalid arguments"));
             }
         }
 
         if (bytes < 0 || bytes > maxItemSize) {
-            return new ImmediateCommand(() -> {
-                maybeApplyDelayedFlush();
-                return handleSimpleLine("CLIENT_ERROR bad data chunk");
-            });
+            return new ImmediateCommand(() -> closeWithError("CLIENT_ERROR bad data chunk"));
         }
 
-        Duration ttl = parseExpiration(exptime);
-        var pending = new PendingStorageCommand(command, parts[1], flags, ttl, (int) bytes, noreply, isCas, casUnique);
+        var pending = new PendingStorageCommand(command, parts[1], flags, exptime, (int) bytes, noreply, isCas, casUnique);
         return new StorageCommand(pending, payload -> withHandoffResponse(pending.noreply(),
                 () -> handleStoragePayload(pending, payload, operation)));
     }
 
     private CommandResult handleStoragePayload(PendingStorageCommand pending, Buffer payload, StorageOperation operation)
     {
-        maybeApplyDelayedFlush();
         if (payload.length() != pending.totalLength()
                 || payload.getByte(pending.bytes()) != '\r'
                 || payload.getByte(pending.bytes() + 1) != '\n') {
-            return handleSimpleLine("CLIENT_ERROR bad data chunk");
+            return closeWithError("CLIENT_ERROR bad data chunk");
         }
+        long expireAt = expirationDeadline(pending.expirationSeconds(), System.currentTimeMillis());
         byte[] value = payload.getBytes(0, pending.bytes());
         cmdSet.incrementAndGet();
-        String response = operation.store(pending, value, getEntry(pending.key()));
+        String response = operation.store(pending, value, getEntry(pending.key()), expireAt);
         return pending.noreply() ? CommandResult.continueWithoutResponse() : handleSimpleLine(response);
     }
 
-    private String storeSet(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing)
+    private String storeSet(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing,
+                            long expireAt)
     {
-        if (!storeEntry(pending.key(), newEntry(pending, value), pending.ttl())) {
+        var candidate = newEntry(pending, value, expireAt);
+        if (!clusterClient.set(pending.key(), StoredValueCodec.encode(candidate), ttlFromExpireAt(expireAt))) {
             return "NOT_STORED";
         }
         if (existing == null) {
-            incrementItems();
+            totalItems.incrementAndGet();
         }
         return "STORED";
     }
 
-    private String storeAdd(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing)
+    private String storeAdd(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing,
+                            long expireAt)
     {
-        if (!clusterClient.add(pending.key(), StoredValueCodec.encode(newEntry(pending, value)), pending.ttl())) {
+        var candidate = newEntry(pending, value, expireAt);
+        if (!clusterClient.add(pending.key(), StoredValueCodec.encode(candidate), ttlFromExpireAt(expireAt))) {
             return "NOT_STORED";
         }
-        incrementItems();
+        totalItems.incrementAndGet();
         return "STORED";
     }
 
-    private String storeReplace(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing)
+    private String storeReplace(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing,
+                            long expireAt)
     {
         StoredValueCodec.StoredValue current = existing;
         for (int attempt = 0; attempt < maxCasRetries; attempt++) {
             if (current == null) {
                 return "NOT_STORED";
             }
-            var candidate = newEntry(pending, value);
-            if (clusterClient.compareAndSwap(pending.key(), StoredValueCodec.encode(candidate), current.cas(), pending.ttl())) {
+            var candidate = newEntry(pending, value, expireAt);
+            if (clusterClient.compareAndSwap(pending.key(), StoredValueCodec.encode(candidate), current.cas(), ttlFromExpireAt(expireAt))) {
                 return "STORED";
             }
             current = getEntry(pending.key());
@@ -247,7 +239,8 @@ public final class CacheCommandProcessor
         };
     }
 
-    private String storeCas(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing)
+    private String storeCas(PendingStorageCommand pending, byte[] value, StoredValueCodec.StoredValue existing,
+                            long expireAt)
     {
         if (existing == null) {
             return "NOT_FOUND";
@@ -255,16 +248,16 @@ public final class CacheCommandProcessor
         if (existing.cas() != pending.casUnique()) {
             return "EXISTS";
         }
-        var candidate = newEntry(pending, value);
-        if (!clusterClient.compareAndSwap(pending.key(), StoredValueCodec.encode(candidate), pending.casUnique(), pending.ttl())) {
+        var candidate = newEntry(pending, value, expireAt);
+        if (!clusterClient.compareAndSwap(pending.key(), StoredValueCodec.encode(candidate), pending.casUnique(), ttlFromExpireAt(expireAt))) {
             return getEntry(pending.key()) == null ? "NOT_FOUND" : "EXISTS";
         }
         return "STORED";
     }
 
-    private StoredValueCodec.StoredValue newEntry(PendingStorageCommand pending, byte[] value)
+    private StoredValueCodec.StoredValue newEntry(PendingStorageCommand pending, byte[] value, long expireAt)
     {
-        return new StoredValueCodec.StoredValue(value, pending.flags(), nextCas(), computeExpireAt(pending.ttl()));
+        return new StoredValueCodec.StoredValue(value, pending.flags(), nextCas(), expireAt);
     }
 
     private CasUpdateStatus appendOrPrepend(String key,
@@ -300,9 +293,11 @@ public final class CacheCommandProcessor
 
     private CommandResult handleGet(String[] parts, boolean includeCas)
     {
-        maybeApplyDelayedFlush();
         if (parts.length < 2) {
             return handleSimpleLine("CLIENT_ERROR bad command line format");
+        }
+        if (parts.length - 1 > MAX_GET_KEYS) {
+            return handleSimpleLine("CLIENT_ERROR too many keys");
         }
         cmdGet.incrementAndGet();
         long now = System.currentTimeMillis();
@@ -315,20 +310,25 @@ public final class CacheCommandProcessor
                 continue;
             }
             getHits.incrementAndGet();
-            String header = includeCas
-                    ? String.format(Locale.ROOT, "VALUE %s %d %d %d", key, entry.flags(), entry.value().length, entry.cas())
-                    : String.format(Locale.ROOT, "VALUE %s %d %d", key, entry.flags(), entry.value().length);
+            String header = "VALUE " + key + " " + Integer.toUnsignedString(entry.flags()) + " " + entry.value().length;
+            if (includeCas) {
+                header += " " + Long.toUnsignedString(entry.cas());
+            }
+            long responseBytes = (long) response.length() + header.length()
+                    + entry.value().length + GET_END.length() + 3 * CRLF.length;
+            if (parts.length > 2 && responseBytes > MAX_MULTI_GET_RESPONSE_BYTES) {
+                return handleSimpleLine("SERVER_ERROR multi-get response too large");
+            }
             writeLine(response, header);
             response.appendBytes(entry.value());
             response.appendBytes(CRLF);
         }
-        writeLine(response, "END");
+        writeLine(response, GET_END);
         return CommandResult.continueWith(response);
     }
 
     private CommandResult handleDelete(String[] parts)
     {
-        maybeApplyDelayedFlush();
         if (parts.length < 2) {
             return handleSimpleLine("CLIENT_ERROR bad command line format");
         }
@@ -337,9 +337,6 @@ public final class CacheCommandProcessor
             return handleSimpleLine("CLIENT_ERROR invalid arguments");
         }
         boolean removed = clusterClient.delete(parts[1]);
-        if (removed) {
-            decrementCurrItems();
-        }
         if (noreply) {
             return CommandResult.continueWithoutResponse();
         }
@@ -348,7 +345,6 @@ public final class CacheCommandProcessor
 
     private CommandResult handleIncrDecr(String[] parts, boolean increment)
     {
-        maybeApplyDelayedFlush();
         if (parts.length < 3) {
             return handleSimpleLine("CLIENT_ERROR bad command line format");
         }
@@ -403,7 +399,6 @@ public final class CacheCommandProcessor
 
     private CommandResult handleTouch(String[] parts)
     {
-        maybeApplyDelayedFlush();
         if (parts.length < 3) {
             return handleSimpleLine("CLIENT_ERROR bad command line format");
         }
@@ -413,14 +408,15 @@ public final class CacheCommandProcessor
         }
         long exptime;
         try {
-            exptime = Long.parseLong(parts[2]);
+            exptime = parseExpirationSeconds(parts[2]);
         } catch (NumberFormatException e) {
             return handleSimpleLine("CLIENT_ERROR numeric value expected");
         }
-        Duration ttl = parseExpiration(exptime);
-        if (Duration.ZERO.equals(ttl)) {
+        long now = System.currentTimeMillis();
+        long expireAt = expirationDeadline(exptime, now);
+        if (expireAt > 0L && expireAt <= now) {
             if (clusterClient.delete(parts[1])) {
-                decrementCurrItems();
+                cmdTouch.incrementAndGet();
                 return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("TOUCHED");
             }
             return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("NOT_FOUND");
@@ -430,13 +426,8 @@ public final class CacheCommandProcessor
             if (current == null) {
                 return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("NOT_FOUND");
             }
-            long expireAt = computeExpireAt(ttl);
             StoredValueCodec.StoredValue candidate = new StoredValueCodec.StoredValue(current.value(), current.flags(), current.cas(), expireAt);
-            Duration effectiveTtl = ttl;
-            if (effectiveTtl == null) {
-                effectiveTtl = ttlFromExpireAt(expireAt);
-            }
-            if (clusterClient.compareAndSwap(parts[1], StoredValueCodec.encode(candidate), current.cas(), effectiveTtl)) {
+            if (clusterClient.compareAndSwap(parts[1], StoredValueCodec.encode(candidate), current.cas(), ttlFromExpireAt(expireAt))) {
                 cmdTouch.incrementAndGet();
                 return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("TOUCHED");
             }
@@ -447,21 +438,20 @@ public final class CacheCommandProcessor
 
     private CommandResult handleFlushAll(String[] parts)
     {
-        maybeApplyDelayedFlush();
         boolean noreply = false;
         long delaySeconds = 0L;
         if (parts.length == 2) {
             if ("noreply".equalsIgnoreCase(parts[1])) {
                 noreply = true;
             } else {
-                Long parsed = parseNonNegativeLong(parts[1]);
+                Long parsed = parseFlushDelaySeconds(parts[1]);
                 if (parsed == null) {
                     return handleSimpleLine("CLIENT_ERROR numeric value expected");
                 }
                 delaySeconds = parsed;
             }
         } else if (parts.length == 3) {
-            Long parsed = parseNonNegativeLong(parts[1]);
+            Long parsed = parseFlushDelaySeconds(parts[1]);
             if (parsed == null) {
                 return handleSimpleLine("CLIENT_ERROR numeric value expected");
             }
@@ -475,22 +465,24 @@ public final class CacheCommandProcessor
         }
 
         cmdFlush.incrementAndGet();
-        if (delaySeconds <= 0L) {
-            clusterClient.clear();
-            currItems.set(0L);
-            flushDeadlineMillis.set(0L);
-        } else {
-            long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(delaySeconds);
-            flushDeadlineMillis.set(deadline);
+        long now = System.currentTimeMillis();
+        long deadline = expirationDeadline(delaySeconds, now);
+        try {
+            if (deadline <= now) {
+                clusterClient.clear();
+            } else {
+                clusterClient.scheduleClear(Duration.ofMillis(deadline - now));
+            }
+            return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("OK");
+        } catch (RuntimeException e) {
+            return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("SERVER_ERROR flush failed");
         }
-
-        return noreply ? CommandResult.continueWithoutResponse() : handleSimpleLine("OK");
     }
 
-    private Long parseNonNegativeLong(String value)
+    private Long parseFlushDelaySeconds(String value)
     {
         try {
-            long parsed = Long.parseLong(value);
+            long parsed = parseExpirationSeconds(value);
             if (parsed < 0) {
                 throw new NumberFormatException();
             }
@@ -502,7 +494,6 @@ public final class CacheCommandProcessor
 
     private CommandResult handleStats()
     {
-        maybeApplyDelayedFlush();
         long now = System.currentTimeMillis();
         Buffer out = Buffer.buffer();
         writeStat(out, "pid", ProcessHandle.current().pid());
@@ -517,7 +508,7 @@ public final class CacheCommandProcessor
         writeStat(out, "cmd_flush", cmdFlush.get());
         writeStat(out, "get_hits", getHits.get());
         writeStat(out, "get_misses", getMisses.get());
-        writeStat(out, "curr_items", currItems.get());
+        writeStat(out, "curr_items", liveItemCount.getAsLong());
         writeStat(out, "total_items", totalItems.get());
         writeLine(out, "END");
         return CommandResult.continueWith(out);
@@ -525,7 +516,6 @@ public final class CacheCommandProcessor
 
     private CommandResult handleVersion()
     {
-        maybeApplyDelayedFlush();
         return handleSimpleLine("VERSION " + getVersion());
     }
 
@@ -534,16 +524,9 @@ public final class CacheCommandProcessor
         return CommandResult.continueWith(lineBuffer(line));
     }
 
-    private void maybeApplyDelayedFlush()
+    private CommandResult closeWithError(String line)
     {
-        long deadline = flushDeadlineMillis.get();
-        if (deadline <= 0L) {
-            return;
-        }
-        if (System.currentTimeMillis() >= deadline && flushDeadlineMillis.compareAndSet(deadline, 0L)) {
-            clusterClient.clear();
-            currItems.set(0L);
-        }
+        return new CommandResult(lineBuffer(line), false);
     }
 
     private StoredValueCodec.StoredValue getEntry(String key)
@@ -558,34 +541,11 @@ public final class CacheCommandProcessor
         return entry;
     }
 
-    private boolean storeEntry(String key, StoredValueCodec.StoredValue entry, Duration ttl)
-    {
-        Duration effectiveTtl = ttl;
-        if (effectiveTtl == null) {
-            effectiveTtl = ttlFromExpireAt(entry.expireAt());
-        }
-        return clusterClient.set(key, StoredValueCodec.encode(entry), effectiveTtl);
-    }
-
     private long nextCas()
     {
         long token;
         do { token = CAS_RANDOM.nextLong() & Long.MAX_VALUE; } while (token == 0);
         return token;
-    }
-
-    private long computeExpireAt(Duration ttl)
-    {
-        if (ttl == null || ttl.isZero() || ttl.isNegative()) {
-            return 0L;
-        }
-        long now = System.currentTimeMillis();
-        long millis = ttl.toMillis();
-        long expireAt = now + millis;
-        if (expireAt <= 0L) {
-            return Long.MAX_VALUE;
-        }
-        return expireAt;
     }
 
     private Duration ttlFromExpireAt(long expireAt)
@@ -608,34 +568,21 @@ public final class CacheCommandProcessor
         TOO_LARGE
     }
 
-    private void incrementItems()
+    private static long parseExpirationSeconds(String value)
     {
-        currItems.incrementAndGet();
-        totalItems.incrementAndGet();
+        long seconds = Long.parseLong(value);
+        if (seconds < Integer.MIN_VALUE || seconds > MAX_EXPIRATION_SECONDS) {
+            throw new NumberFormatException("Expiration is outside the 32-bit range");
+        }
+        return seconds;
     }
 
-    private void decrementCurrItems()
+    private static long expirationDeadline(long seconds, long now)
     {
-        currItems.updateAndGet(prev -> Math.max(0L, prev - 1L));
-    }
-
-    private Duration parseExpiration(long exptime)
-    {
-        if (exptime < 0) {
-            return Duration.ZERO;
-        }
-        if (exptime == 0) {
-            return null;
-        }
-        if (exptime > THIRTY_DAYS_SECONDS) {
-            long now = Instant.now().getEpochSecond();
-            long delta = exptime - now;
-            if (delta <= 0) {
-                return Duration.ZERO;
-            }
-            return Duration.ofSeconds(delta);
-        }
-        return Duration.ofSeconds(exptime);
+        if (seconds < 0L) return now;
+        if (seconds == 0L) return 0L;
+        if (seconds > THIRTY_DAYS_SECONDS) return seconds * 1000L;
+        return now + seconds * 1000L;
     }
 
     private void writeLine(Buffer buffer, String line)

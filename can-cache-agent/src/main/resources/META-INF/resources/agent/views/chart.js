@@ -1,33 +1,35 @@
 import { $, text, el } from "../modules/components.js";
 import { bytes, date } from "../modules/format.js";
+import { trafficWindow } from "../modules/model.js";
 
-function line(values, width, height, ceiling) {
-    if (values.length < 2) return "";
-    return values.map((value, index) => `${index ? "L" : "M"}${(index / (values.length - 1) * width).toFixed(2)},${(height - 2 - value / ceiling * (height - 5)).toFixed(2)}`).join(" ");
+function paths(segments, value, start, end, width, height, ceiling, area = false) {
+    const x = time => ((time - start) / Math.max(1, end - start) * width).toFixed(2);
+    const y = sample => (height - 3 - value(sample) / ceiling * (height - 6)).toFixed(2);
+    return segments.map(segment => {
+        const first = segment[0], last = segment.at(-1);
+        // Each first rate represents its observed interval, including a lone sample.
+        const path = `M${x(first.from)},${y(first)} `
+            + segment.map(sample => `L${x(sample.time)},${y(sample)}`).join(" ");
+        return area ? `${path} L${x(last.time)},${height} L${x(first.from)},${height} Z` : path;
+    }).join(" ");
 }
 export function renderChart(state) {
-    const last = state.samples.at(-1);
-    const samples = state.samples.filter(sample => sample.time >= (last?.time || 0) - state.range * 1000);
+    const { start, end, samples, segments } = trafficWindow(state);
+    const latest = state.autoRefresh && !state.stale && state.latestTraffic?.time === end ? state.latestTraffic : null;
     const peak = Math.max(0, ...samples.flatMap(sample => [sample.incoming, sample.outgoing]));
     const ceiling = Math.max(3, peak * 1.15);
-    text("rate-in", last ? `${bytes(last.incoming)}/sn` : "—"); text("rate-out", last ? `${bytes(last.outgoing)}/sn` : "—");
-    text("chart-peak", `Tepe: ${last ? `${bytes(peak)}/sn` : "—"}`);
-    // X positions use actual timestamps, including gaps during pauses or lost connectivity.
-    function trafficPath(key) {
-        if (samples.length < 2) return "";
-        const span = Math.max(1, last.time - samples[0].time);
-        return samples.map((sample, index) => `${index ? "L" : "M"}${((sample.time - samples[0].time) / span * 800).toFixed(2)},${(177 - sample[key] / ceiling * 174).toFixed(2)}`).join(" ");
+    text("rate-in", latest ? `${bytes(latest.incoming)}/sn` : "—"); text("rate-out", latest ? `${bytes(latest.outgoing)}/sn` : "—");
+    text("chart-peak", `Tepe: ${samples.length ? `${bytes(peak)}/sn` : "—"}`);
+    $("traffic-line-in").setAttribute("d", paths(segments, sample => sample.incoming, start, end, 800, 180, ceiling));
+    $("traffic-line-out").setAttribute("d", paths(segments, sample => sample.outgoing, start, end, 800, 180, ceiling));
+    $("traffic-area").setAttribute("d", paths(segments, sample => sample.incoming, start, end, 800, 180, ceiling, true));
+    $("chart-empty").hidden = samples.length > 0;
+    text("chart-empty", "Bu aralıkta trafik ölçümü yok.");
+    $("chart-y-axis").replaceChildren(...[1, 2 / 3, 1 / 3, 0].map(ratio => el("span", "", samples.length ? bytes(ceiling * ratio) : "—")));
+    $("chart-x-axis").replaceChildren(...[0, 1 / 3, 2 / 3, 1].map(ratio => el("span", "", samples.length ? date(start + (end - start) * ratio, true) : "—")));
+    text("sample-count", `${samples.length} trafik örneği · son ${state.range} sn`);
+    for (const [id, value] of [["connections-spark", sample => sample.connections], ["traffic-spark", sample => sample.incoming + sample.outgoing]]) {
+        $(id).querySelector("path").setAttribute("d", paths(segments, value, start, end, 92, 30, Math.max(1, ...samples.map(value))));
     }
-    const incoming = trafficPath("incoming");
-    $("traffic-line-in").setAttribute("d", incoming); $("traffic-line-out").setAttribute("d", trafficPath("outgoing"));
-    $("traffic-area").setAttribute("d", incoming ? `${incoming} L800,180 L0,180 Z` : "");
-    $("chart-empty").hidden = samples.length >= 2;
-    $("chart-y-axis").replaceChildren(...[1, 2 / 3, 1 / 3, 0].map(ratio => el("span", "", bytes(ceiling * ratio))));
-    $("chart-x-axis").replaceChildren(...[0, 1 / 3, 2 / 3, 1].map(ratio => el("span", "", samples.length >= 2 ? date(samples[0].time + (last.time - samples[0].time) * ratio, true) : "—")));
-    text("sample-count", `${samples.length} trafik örneği · bu oturum`);
-    const connections = state.samples.slice(-25).map(sample => sample.connections);
-    const traffic = state.samples.slice(-25).map(sample => sample.incoming + sample.outgoing);
-    $("connections-spark").querySelector("path").setAttribute("d", line(connections, 92, 30, Math.max(1, ...connections)));
-    $("traffic-spark").querySelector("path").setAttribute("d", line(traffic, 92, 30, Math.max(1, ...traffic)));
-    $("traffic-chart").setAttribute("aria-label", `Trafik grafiği. ${samples.length} örnek. Gelen ${last ? bytes(last.incoming) : "bilinmiyor"}, giden ${last ? bytes(last.outgoing) : "bilinmiyor"} / saniye.`);
+    $("traffic-chart").setAttribute("aria-label", `Trafik grafiği. ${samples.length} örnek. Kesintiler boşluk olarak gösterilir. Gelen ${latest ? bytes(latest.incoming) : "bilinmiyor"}, giden ${latest ? bytes(latest.outgoing) : "bilinmiyor"} / saniye.`);
 }

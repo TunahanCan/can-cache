@@ -1,7 +1,7 @@
 import { $, text, icon, hydrateIcons } from "./modules/components.js";
 import { createAgentClient } from "./modules/api.js";
 import { createPoller } from "./modules/poller.js";
-import { createDashboardState, collectTraffic, eventKind } from "./modules/model.js";
+import { createDashboardState, collectTraffic, interruptTraffic, eventKind } from "./modules/model.js";
 import { list } from "./modules/format.js";
 import { createNavigation } from "./modules/navigation.js";
 import { copy, exportSnapshot, exportComparison, initializeTheme } from "./modules/actions.js";
@@ -32,7 +32,7 @@ const poller = createPoller({
         $("refresh-button").setAttribute("aria-busy", String(loading));
     },
     onData(data) {
-        collectTraffic(state, data);
+        collectTraffic(state, data, state.autoRefresh);
         collectNodeTraffic(state.comparison, data, state.autoRefresh);
         state.payload = data; state.stale = false;
         $("error-banner").hidden = true; $("export-button").disabled = false;
@@ -41,9 +41,11 @@ const poller = createPoller({
     },
     onError(error) {
         state.stale = true; $("error-banner").hidden = false;
+        interruptTraffic(state);
         interruptComparison(state.comparison);
         text("error-message", `${error.name === "AbortError" ? "İstek zaman aşımına uğradı." : "Durum bilgisi alınamadı."} ${state.payload ? "Son alınan veriler gösteriliyor." : "Agent bağlantısını kontrol edin."}`);
         renderStatus(state);
+        if (state.view === "overview") renderChart(state);
         if (state.view === "comparison") renderComparison(state);
         if (dialog.open) renderDetail(state);
     }
@@ -55,12 +57,14 @@ $("export-button").addEventListener("click", () => exportSnapshot(state));
 $("compare-export").addEventListener("click", () => exportComparison(state));
 $("auto-refresh-button").addEventListener("click", () => {
     state.autoRefresh = !state.autoRefresh;
+    interruptTraffic(state);
     interruptComparison(state.comparison);
     $("auto-refresh-button").setAttribute("aria-pressed", String(state.autoRefresh));
     text("auto-refresh-label", state.autoRefresh ? "Canlı" : "Duraklatıldı");
     $("auto-refresh-icon").replaceChildren(...icon(state.autoRefresh ? "pause" : "play").childNodes);
     text("next-refresh", state.autoRefresh ? "3 saniyede bir yenilenir" : "Otomatik yenileme duraklatıldı");
     renderStatus(state);
+    if (state.view === "overview") renderChart(state);
     if (state.view === "comparison") renderComparison(state);
     poller.setEnabled(state.autoRefresh);
 });

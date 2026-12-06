@@ -55,8 +55,7 @@ public class HealthService {
     void start() {
         stopped = false;
         client = vertx.createNetClient(new NetClientOptions()
-                .setConnectTimeout((int) Math.min(Integer.MAX_VALUE,
-                        Math.max(1L, config.health().connectTimeout().toMillis()))));
+                .setConnectTimeout((int) Math.clamp(config.health().connectTimeout().toMillis(), 1L, Integer.MAX_VALUE)));
         probe = this::probeProtocol;
 
         checkAll();

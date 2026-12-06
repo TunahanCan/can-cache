@@ -13,6 +13,9 @@ public interface Node<K,V>
     boolean set(K key, V value, Duration ttl);
     V get(K key);
     boolean delete(K key);
+    default boolean replayLegacyDelete(K key) {
+        return delete(key);
+    }
     boolean compareAndSwap(K key, V value, long expectedCas, Duration ttl);
     /** Apply a replication record only if it is not older than the stored version. */
     default boolean apply(K key, V value, Duration ttl) {
@@ -28,5 +31,8 @@ public interface Node<K,V>
         }
     }
     void clear();
+    default void installFlush(FlushState.Snapshot snapshot) {
+        throw new UnsupportedOperationException("Node does not support replicated flush");
+    }
     String id();
 }

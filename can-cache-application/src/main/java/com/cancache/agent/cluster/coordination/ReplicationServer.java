@@ -1,6 +1,7 @@
 package com.cancache.agent.cluster.coordination;
 
 import com.cancache.agent.cluster.ClusterState;
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.config.AppProperties;
 import com.cancache.agent.constants.NodeProtocol;
@@ -250,6 +251,7 @@ public class ReplicationServer implements AutoCloseable
                 case NodeProtocol.CMD_GET -> new GetCommandDecoder();
                 case NodeProtocol.CMD_DELETE -> new DeleteCommandDecoder();
                 case NodeProtocol.CMD_CLEAR -> new ClearCommandDecoder();
+                case NodeProtocol.CMD_INSTALL_FLUSH -> new InstallFlushCommandDecoder();
                 case NodeProtocol.CMD_CAS -> new CasCommandDecoder();
                 case NodeProtocol.CMD_JOIN -> new JoinCommandDecoder();
                 case NodeProtocol.CMD_STREAM -> new StreamCommandDecoder();
@@ -488,6 +490,20 @@ public class ReplicationServer implements AutoCloseable
             }
         }
 
+        private final class InstallFlushCommandDecoder implements CommandDecoder
+        {
+            @Override
+            public CommandAction tryDecode(ByteBufferReader reader)
+            {
+                if (!reader.has(FlushState.WIRE_BYTES)) return null;
+                var snapshot = FlushState.Snapshot.fromBytes(reader.readBytes(FlushState.WIRE_BYTES));
+                return () -> {
+                    engine.flushState().merge(snapshot);
+                    return Buffer.buffer(1).appendByte(NodeProtocol.RESP_OK);
+                };
+            }
+        }
+
         private final class CasCommandDecoder extends BaseCommandDecoder
         {
             private enum Stage { HEADER, KEY, VALUE }
@@ -605,8 +621,7 @@ public class ReplicationServer implements AutoCloseable
             if (expireAt <= 0L) {
                 stored = engine.set(key, value);
             } else if (expireAt <= now) {
-                engine.delete(key);
-                stored = true;
+                stored = false;
             } else {
                 long ttlMillis = expireAt - now;
                 stored = engine.set(key, value, Duration.ofMillis(ttlMillis));
@@ -670,8 +685,7 @@ public class ReplicationServer implements AutoCloseable
             if (expireAt <= 0L) {
                 stored = engine.compareAndSwap(key, value, expectedCas, null);
             } else if (expireAt <= now) {
-                engine.delete(key);
-                stored = true;
+                stored = false;
             } else {
                 long ttlMillis = expireAt - now;
                 stored = engine.compareAndSwap(key, value, expectedCas, Duration.ofMillis(ttlMillis));

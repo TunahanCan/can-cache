@@ -27,15 +27,22 @@ class FlushIntegrationTest extends IntegrationTestSupport {
     @Test
     void delayedFlushKeepsDataUntilDeadlineThenInvalidates() throws Exception {
         String key = key("flush-later");
-        try (CanCacheClient client = agentClient()) {
-            assertEquals("STORED", client.set(key, 0, TTL, "value"));
-            assertEquals("OK", client.flushAll(Duration.ofSeconds(1)));
-            assertValue(client, key, "value");
-            IntegrationEnvironment.await("delayed flush", Duration.ofSeconds(5), () -> assertTrue(client.getValue(key).isEmpty()));
+        String freshKey = key("after-flush-deadline");
+        var nodes = IntegrationEnvironment.nodes();
+        try (var issuer = IntegrationEnvironment.connect(nodes.getFirst().cache());
+             var reader = IntegrationEnvironment.connect(nodes.get(1).cache())) {
+            assertEquals("STORED", issuer.set(key, 0, TTL, "value"));
+            assertEquals("OK", issuer.flushAll(Duration.ofSeconds(1)));
+            assertValue(reader, key, "value");
+            IntegrationEnvironment.await("delayed flush at a different node", Duration.ofSeconds(5),
+                    () -> assertTrue(reader.getValue(key).isEmpty()));
+            assertEquals("STORED", reader.set(freshKey, 0, TTL, "fresh"));
+            assertValue(issuer, freshKey, "fresh");
         }
         for (var node : IntegrationEnvironment.nodes()) {
             try (CanCacheClient client = IntegrationEnvironment.connect(node.cache())) {
                 assertTrue(client.getValue(key).isEmpty(), node.address());
+                assertValue(client, freshKey, "fresh");
             }
         }
     }

@@ -1,6 +1,9 @@
 package com.cancache.agent.core;
 
 import com.cancache.agent.codec.Codec;
+import com.cancache.agent.codec.StringCodec;
+import com.cancache.agent.cluster.FlushState;
+import com.cancache.agent.cluster.ReplicaRecord;
 import com.cancache.agent.constants.NodeProtocol;
 import com.cancache.agent.core.model.CacheValue;
 import com.cancache.agent.core.model.CasDecision;
@@ -68,6 +71,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     private final Counter hitCounter;
     private final Counter missCounter;
     private final Counter evictionCounter;
+    private final Counter expirationCounter;
     private final Timer getTimer;
     private final Timer setTimer;
     private final Timer deleteTimer;
@@ -78,6 +82,8 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     private final CopyOnWriteArrayList<RemovalListener<K>> removalListeners;
     private volatile long cleanerTimerId = -1L;
     private final AtomicBoolean cleanerInFlight = new AtomicBoolean();
+    private final FlushState flushState = new FlushState();
+    private FlushState.Generation purgedGeneration = FlushState.Generation.INITIAL;
 
     // ========================================
     // Constructor (Private - Builder kullanılmalı)
@@ -106,6 +112,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         this.hitCounter = createCounter("cache_hits");
         this.missCounter = createCounter("cache_misses");
         this.evictionCounter = createCounter("cache_evictions");
+        this.expirationCounter = createCounter("cache_expirations");
         this.getTimer = createTimer("cache_get");
         this.setTimer = createTimer("cache_set");
         this.deleteTimer = createTimer("cache_del");
@@ -271,9 +278,13 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             long expireAt = calculateExpiration(ttl, System.currentTimeMillis());
             int index = getSegmentIndex(key);
             CacheValue replacement = new CacheValue(valueCodec.encode(value), expireAt);
-            boolean stored = segments[index].putIf(key, replacement, existing -> predicate.test(
-                    existing == null || existing.expired(System.currentTimeMillis())
-                            ? null : valueCodec.decode(existing.value())));
+            boolean stored = segments[index].putIf(key, replacement, existing -> {
+                FlushState.Generation cutoff = flushState.active();
+                if (!FlushState.allows(value, cutoff)) return false;
+                V previous = existing == null || existing.expired(System.currentTimeMillis())
+                        ? null : valueCodec.decode(existing.value());
+                return predicate.test(FlushState.allows(previous, cutoff) ? previous : null);
+            });
             if (stored) {
                 publishEvent("keyspace:set", key);
             }
@@ -303,7 +314,8 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             byte[] encodedValue = valueCodec.encode(value);
             CacheValue cacheValue = new CacheValue(encodedValue, expireAt);
 
-            boolean stored = segments[segmentIndex].put(key, cacheValue);
+            boolean stored = segments[segmentIndex].putIf(key, cacheValue,
+                    _ -> FlushState.allows(value, flushState.active()));
             if (!stored) {
                 return false;
             }
@@ -337,13 +349,18 @@ public final class CacheEngine<K, V> implements AutoCloseable {
 
             // Süre dolmuş mu kontrol et
             if (cacheValue.expired(System.currentTimeMillis())) {
-                getSegment(key).removeIfMatches(key, cacheValue.expireAtMillis());
+                getSegment(key).removeExpired(key, cacheValue);
                 incrementCounter(missCounter);
                 return null;
             }
 
+            V value = valueCodec.decode(cacheValue.value());
+            if (!FlushState.allows(value, flushState.active())) {
+                incrementCounter(missCounter);
+                return null;
+            }
             incrementCounter(hitCounter);
-            return valueCodec.decode(cacheValue.value());
+            return value;
         } finally {
             recordTiming(getTimer, startTime);
         }
@@ -360,16 +377,16 @@ public final class CacheEngine<K, V> implements AutoCloseable {
 
         long startTime = System.nanoTime();
         try {
-            boolean removed = getSegment(key).remove(key) != null;
-
-            if (removed) {
-                publishEvent("keyspace:del", key);
-            }
-
-            return removed;
+            return getSegment(key).remove(key) != null;
         } finally {
             recordTiming(deleteTimer, startTime);
         }
+    }
+
+    /** Legacy replicated deletes carry no generation and cannot cross an activated flush. */
+    public boolean deleteLegacy(K key) {
+        return getSegment(key).removeMatching(key,
+                _ -> flushState.active().equals(FlushState.Generation.INITIAL), CacheSegment.Removal.EXPLICIT);
     }
 
     /**
@@ -382,7 +399,10 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         Objects.requireNonNull(key, "Anahtar null olamaz");
 
         CacheValue cacheValue = getSegment(key).get(key);
-        return cacheValue != null && !cacheValue.expired(System.currentTimeMillis());
+        if (cacheValue == null || cacheValue.expired(System.currentTimeMillis())) return false;
+        FlushState.Generation cutoff = flushState.active();
+        return cutoff.equals(FlushState.Generation.INITIAL)
+                || FlushState.allows(valueCodec.decode(cacheValue.value()), cutoff);
     }
 
     /**
@@ -403,6 +423,29 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             total += segment.size();
         }
         return total;
+    }
+
+    public FlushState flushState() {
+        return flushState;
+    }
+
+    /** Local visible entries, excluding tombstones and both storage and protocol expirations. */
+    public int liveItemCount() {
+        long now = System.currentTimeMillis();
+        if (valueCodec == StringCodec.UTF8) {
+            FlushState.Generation cutoff = flushState.active();
+            java.util.function.Predicate<CacheValue> visible = value ->
+                    !value.expired(now) && ReplicaRecord.isLiveUtf8(value.value(), now, cutoff);
+            int count = 0;
+            for (CacheSegment<K> segment : segments) count += segment.countMatching(visible);
+            return count;
+        }
+        int[] count = {0};
+        forEachEntry((key, bytes, expireAt) -> {
+            V value = valueCodec.decode(bytes);
+            if (!(value instanceof String encoded) || ReplicaRecord.liveValue(encoded, now) != null) count[0]++;
+        });
+        return count[0];
     }
 
     /** Number of currently indexed deadlines; at most one per retained expiring key. */
@@ -437,6 +480,8 @@ public final class CacheEngine<K, V> implements AutoCloseable {
             long now = System.currentTimeMillis();
 
             CasResult result = segment.compareAndSwap(key, existing -> {
+                FlushState.Generation cutoff = flushState.active();
+                if (!FlushState.allows(newValue, cutoff)) return CasDecision.fail();
                 // Mevcut değer yoksa başarısız
                 if (existing == null) {
                     return CasDecision.fail();
@@ -450,6 +495,7 @@ public final class CacheEngine<K, V> implements AutoCloseable {
                 // CAS değerini kontrol et
                 @SuppressWarnings("unchecked")
                 String encoded = (String) valueCodec.decode(existing.value());
+                if (!FlushState.allows(encoded, cutoff)) return CasDecision.fail();
                 StoredValueCodec.StoredValue stored = StoredValueCodec.decode(encoded);
 
                 if (stored.cas() != expectedCas) {
@@ -507,7 +553,11 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         for (CacheSegment<K> segment : segments) {
             segment.forEach((key, value) -> {
                 if (!value.expired(now)) {
-                    consumer.accept(key, value.value(), value.expireAtMillis());
+                    FlushState.Generation cutoff = flushState.active();
+                    if (cutoff.equals(FlushState.Generation.INITIAL)
+                            || FlushState.allows(valueCodec.decode(value.value()), cutoff)) {
+                        consumer.accept(key, value.value(), value.expireAtMillis());
+                    }
                 }
             });
         }
@@ -571,18 +621,20 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         int segmentIndex = getSegmentIndex(key);
         CacheSegment<K> segment = segments[segmentIndex];
 
-        // Süre zaten dolmuşsa silip çık
-        if (expireAt > NO_EXPIRATION && expireAt <= System.currentTimeMillis()) {
-            segment.remove(key);
-            return;
-        }
+        if (expireAt > NO_EXPIRATION && expireAt <= System.currentTimeMillis()) return;
 
-        // Değeri zorla yaz (eviction'ı atla)
-        segment.putForce(key, new CacheValue(value, expireAt));
+        V decoded = valueCodec.decode(value);
+        // Replay bypasses admission, but must respect the active generation and version.
+        segment.putForceIf(key, new CacheValue(value, expireAt), current -> {
+            FlushState.Generation cutoff = flushState.active();
+            if (!FlushState.allows(decoded, cutoff)) return false;
+            V previous = current == null ? null : valueCodec.decode(current.value());
+            return !FlushState.allows(previous, cutoff) || ReplicaRecord.mayApply(previous, decoded);
+        });
     }
 
     private void replayDelete(K key) {
-        getSegment(key).remove(key);
+        deleteLegacy(key);
     }
 
     // ========================================
@@ -607,10 +659,14 @@ public final class CacheEngine<K, V> implements AutoCloseable {
     private void processExpiredKeys() {
         try {
             long now = System.currentTimeMillis();
+            FlushState.Generation cutoff = flushState.active();
             for (CacheSegment<K> segment : segments) {
-                int expired = segment.expireEntries(now);
-                if (evictionCounter != null && expired > 0) evictionCounter.add(expired);
+                segment.expireEntries(now);
+                if (!purgedGeneration.equals(cutoff)) {
+                    segment.removeFlushed(value -> !FlushState.allows(valueCodec.decode(value.value()), cutoff));
+                }
             }
+            purgedGeneration = cutoff;
         } catch (Exception e) {
             // Temizleyici hatası loglansın ama devam etsin
         }
@@ -640,7 +696,9 @@ public final class CacheEngine<K, V> implements AutoCloseable {
         }
     }
 
-    private void onKeyRemoved(K key) {
+    private void onKeyRemoved(K key, CacheSegment.Removal reason) {
+        if (reason == CacheSegment.Removal.EVICTION) incrementCounter(evictionCounter);
+        if (reason == CacheSegment.Removal.EXPIRATION) incrementCounter(expirationCounter);
         // Event yayınla
         if (eventBroker != null) {
             eventBroker.publish("keyspace:del", keyCodec.encode(key));

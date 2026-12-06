@@ -17,7 +17,7 @@ public record DeleteHint(String key) implements Hint
     @Override
     public boolean replay(Node<String, String> node)
     {
-        return node.delete(key);
+        return node.replayLegacyDelete(key);
     }
 
     @Override

@@ -1,5 +1,10 @@
 # Agent ve application kod incelemesi
 
+28 Kasım 2026 tarihli tüm modülleri kapsayan inceleme, o tarihteki bulgular ve
+tekrar üretim örnekleri [CODE_REVIEW_2026-11-28.md](CODE_REVIEW_2026-11-28.md)
+dosyasındadır. Uygulanan düzeltmeler [CODE_REVIEW_FIXES.md](CODE_REVIEW_FIXES.md)
+dosyasında kayıtlıdır.
+
 Quarkus 4 geçişinin daha geniş incelemesi ve güncel doğrulama sonuçları
 [QUARKUS4_REVIEW.md](QUARKUS4_REVIEW.md) dosyasındadır. Aşağıdaki bölüm önceki incelemenin kaydıdır.
 

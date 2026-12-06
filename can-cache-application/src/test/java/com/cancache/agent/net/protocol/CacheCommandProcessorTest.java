@@ -2,6 +2,7 @@ package com.cancache.agent.net.protocol;
 
 import com.cancache.agent.cluster.ClusterClient;
 import com.cancache.agent.cluster.ConsistentHashRing;
+import com.cancache.agent.cluster.FlushState;
 import com.cancache.agent.cluster.HintedHandoffService;
 import com.cancache.agent.cluster.Node;
 import com.cancache.agent.cluster.ReplicaRecord;
@@ -126,8 +127,8 @@ class CacheCommandProcessorTest
     {
         var action = assertInstanceOf(StorageCommand.class, processor.parseCommand("set key 0 0 3"));
         assertEquals(5, action.pending().totalLength());
-        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.execute(Buffer.buffer("abcXX"))));
-        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.execute(Buffer.buffer("a"))));
+        assertTerminalError("CLIENT_ERROR bad data chunk\r\n", action.execute(Buffer.buffer("abcXX")));
+        assertTerminalError("CLIENT_ERROR bad data chunk\r\n", action.execute(Buffer.buffer("a")));
         assertTrue(node.values.isEmpty());
     }
 
@@ -137,7 +138,59 @@ class CacheCommandProcessorTest
         var largeProcessor = new CacheCommandProcessor(cluster, Integer.MAX_VALUE, 3);
         var action = assertInstanceOf(ImmediateCommand.class,
                 largeProcessor.parseCommand("set key 0 0 2147483646"));
-        assertEquals("CLIENT_ERROR bad data chunk\r\n", response(action.executor().get()));
+        assertTerminalError("CLIENT_ERROR bad data chunk\r\n", action.executor().get());
+    }
+
+    @Test
+    void flagsRoundTripAsUnsigned32BitValues()
+    {
+        assertEquals("STORED\r\n", store("set high 2147483648 0 1", "a"));
+        assertEquals("STORED\r\n", store("set max 4294967295 0 1", "b"));
+        assertEquals("VALUE high 2147483648 1\r\na\r\nVALUE max 4294967295 1\r\nb\r\nEND\r\n",
+                command("get high max"));
+        for (String invalid : new String[]{"-1", "4294967296"}) {
+            var action = assertInstanceOf(ImmediateCommand.class, processor.parseCommand("set bad " + invalid + " 0 1"));
+            assertTerminalError("CLIENT_ERROR numeric value expected\r\n", action.executor().get());
+        }
+    }
+
+    @Test
+    void expirationDeadlineSurvivesWaitingForTheStorageBody() throws InterruptedException
+    {
+        long deadline = System.currentTimeMillis() / 1000 + 1;
+        var action = assertInstanceOf(StorageCommand.class, processor.parseCommand("set absolute 0 " + deadline + " 1"));
+        long untilExpired = deadline * 1000 - System.currentTimeMillis() + 10;
+        if (untilExpired > 0) Thread.sleep(untilExpired);
+
+        assertEquals("STORED\r\n", response(action.execute(Buffer.buffer("x\r\n"))));
+        assertEquals("END\r\n", command("get absolute"));
+        var stored = StoredValueCodec.decode(ReplicaRecord.decode(node.values.get("absolute")).value());
+        assertEquals(deadline * 1000, stored.expireAt());
+    }
+
+    @Test
+    void expirationOutsideProtocolRangeIsRejectedWithoutOverflow()
+    {
+        var storage = assertInstanceOf(ImmediateCommand.class, processor.parseCommand("set bad 0 9223372036854775807 1"));
+        assertTerminalError("CLIENT_ERROR numeric value expected\r\n", storage.executor().get());
+        assertEquals("CLIENT_ERROR numeric value expected\r\n", command("touch bad 4294967296"));
+        assertEquals("CLIENT_ERROR numeric value expected\r\n", command("flush_all 4294967296"));
+    }
+
+    @Test
+    void multiGetReturnsOneErrorWhenDistinctValuesExceedTheResponseBudget()
+    {
+        int itemBytes = 4 * 1024 * 1024;
+        var largeProcessor = new CacheCommandProcessor(cluster, itemBytes, 3);
+        String payload = "v".repeat(itemBytes);
+        assertEquals("STORED\r\n", store(largeProcessor, "set first 0 0 " + itemBytes, payload));
+        assertEquals("STORED\r\n", store(largeProcessor, "set second 0 0 " + itemBytes, payload));
+
+        assertEquals("SERVER_ERROR multi-get response too large\r\n", command(largeProcessor, "get first second"));
+        assertTrue(command(largeProcessor, "get first").startsWith("VALUE first 0 " + itemBytes));
+        String keys = java.util.stream.IntStream.rangeClosed(1, 1025).mapToObj(i -> "key" + i)
+                .collect(java.util.stream.Collectors.joining(" "));
+        assertEquals("CLIENT_ERROR too many keys\r\n", command(largeProcessor, "get " + keys));
     }
 
     @Test
@@ -179,6 +232,12 @@ class CacheCommandProcessorTest
     {
         assertTrue(result.keepAlive());
         return result.response() == null ? null : result.response().toString(StandardCharsets.US_ASCII);
+    }
+
+    private void assertTerminalError(String expected, CommandResult result)
+    {
+        assertFalse(result.keepAlive());
+        assertEquals(expected, result.response().toString(StandardCharsets.US_ASCII));
     }
 
     private static ClusterClient createCluster(Node<String, String> node)
@@ -259,6 +318,12 @@ class CacheCommandProcessorTest
         public void clear()
         {
             values.clear();
+        }
+
+        @Override
+        public void installFlush(FlushState.Snapshot snapshot)
+        {
+            if (snapshot.active().equals(snapshot.latest())) clear();
         }
     }
 }

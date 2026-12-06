@@ -23,8 +23,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClusterConsistencyRegressionTest
@@ -51,7 +53,8 @@ class ClusterConsistencyRegressionTest
         nodes = List.of(leader, replica1, replica2);
         ring = new ConsistentHashRing<>(new FixedPrimaryHash(), 1);
         nodes.forEach(node -> ring.addNode(node, node.id().getBytes(StandardCharsets.UTF_8)));
-        handoff = new HintedHandoffService(new MetricsRegistry());
+        handoff = new HintedHandoffService(new MetricsRegistry(), HintedHandoffService.Settings.defaults(),
+                null, leader.engine.flushState());
         client = newClient(ReadRepairMode.FAST, false);
         assertEquals(leader, ring.getReplicas(KEY.getBytes(StandardCharsets.UTF_8), 3).getFirst());
     }
@@ -62,6 +65,59 @@ class ClusterConsistencyRegressionTest
         clients.forEach(ClusterClient::close);
         if (nodes != null) nodes.forEach(node -> node.engine.close());
         if (vertx != null) vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void flushRejectsPendingHandoffAndAnAlreadyCapturedRepair() {
+        replica2.failNextApply();
+        assertTrue(client.set(KEY, "old", null));
+        String captured = leader.get(KEY);
+        assertEquals(1, handoff.pendingFor(replica2.id()));
+
+        client.clear();
+
+        handoff.replay(replica2.id(), replica2);
+        assertEquals(0, handoff.pendingFor(replica2.id()));
+        assertFalse(replica2.apply(KEY, captured, null));
+        assertNull(client.get(KEY));
+        assertReplicasContain(null);
+
+        assertTrue(client.set(KEY, "fresh", null));
+        assertFalse(replica2.apply(KEY, captured, null));
+        assertReplicasContain("fresh");
+    }
+
+    @Test
+    void strictPlacementRetainsQuorumAndPrimaryAfterMembershipLoss() {
+        var placement = new ConsistentHashRing<String>(new FixedPrimaryHash(), 1);
+        nodes.forEach(node -> placement.addNode(node.id(), node.id().getBytes(StandardCharsets.UTF_8)));
+        var settings = new ClusterClient.ReadRepairSettings(
+                true, ReadRepairMode.QUORUM, false, QuorumPolicy.STRICT, 1, 16, 0);
+        try (var strict = new ClusterClient(ring, 3, StringCodec.UTF8, handoff, null, settings, placement)) {
+            assertTrue(strict.set(KEY, "old", null));
+            ring.removeNode(leader, leader.id().getBytes(StandardCharsets.UTF_8));
+            assertThrows(IllegalStateException.class, () -> strict.add("new-key", "new", null));
+            assertNull(replica1.get("new-key"));
+            assertNull(replica2.get("new-key"));
+
+            ring.removeNode(replica1, replica1.id().getBytes(StandardCharsets.UTF_8));
+            assertFalse(strict.set(KEY, "new", null));
+            assertNull(strict.get(KEY));
+            assertEquals("old", ReplicaRecord.liveValue(replica2.get(KEY)));
+        }
+    }
+
+    @Test
+    void addDoesNotTreatFailedPrimaryRepairAsAnAbsentKey() {
+        leader.failNextApply();
+        assertTrue(client.set(KEY, "existing", null));
+        assertNull(leader.get(KEY));
+        leader.failNextApply();
+
+        assertFalse(client.add(KEY, "replacement", null));
+        assertNull(leader.get(KEY));
+        assertEquals("existing", ReplicaRecord.liveValue(replica1.get(KEY)));
+        assertEquals("existing", ReplicaRecord.liveValue(replica2.get(KEY)));
     }
 
     @Test
@@ -353,6 +409,11 @@ class ClusterConsistencyRegressionTest
         public void clear()
         {
             engine.clear();
+        }
+
+        @Override
+        public void installFlush(FlushState.Snapshot snapshot) {
+            engine.flushState().merge(snapshot);
         }
 
         @Override

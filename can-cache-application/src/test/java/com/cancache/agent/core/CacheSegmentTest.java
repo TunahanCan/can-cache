@@ -24,7 +24,7 @@ class CacheSegmentTest
     {
         policy = new FakePolicy<>();
         removals = new ArrayList<>();
-        segment = new CacheSegment<>(2, policy, removals::add);
+        segment = new CacheSegment<>(2, policy, (key, reason) -> removals.add(key));
     }
 
     @Nested

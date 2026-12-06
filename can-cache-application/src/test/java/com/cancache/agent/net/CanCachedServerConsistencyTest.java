@@ -18,6 +18,8 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -109,6 +111,106 @@ class CanCachedServerConsistencyTest {
     }
 
     @Test
+    void oversizedStorageClosesTheConnectionAfterOneError() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config(16);
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var client = new Client(server.port())) {
+                    String body = "x".repeat(17);
+                    assertEquals("CLIENT_ERROR bad data chunk", client.line("set oversized 0 0 17\r\n" + body + "\r\n"));
+                    assertNull(client.input.readLine());
+                    assertNull(cluster.get("oversized"));
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
+    void currItemsCountsLocalLiveValuesAcrossEntryServersAndExpiresMarkers() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> local = new AppConfig(config).localNode(engine);
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(local, local.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var first = new CanCachedServer(vertx, cluster, config, engine);
+                 var second = new CanCachedServer(vertx, cluster, config, engine)) {
+                first.start();
+                second.start();
+                try (var a = new Client(first.port()); var b = new Client(second.port())) {
+                    assertEquals("STORED", a.line("set shared 0 0 1\r\nx\r\n"));
+                    assertEquals(1, b.currItems());
+                    for (int i = 0; i < 3; i++) {
+                        assertEquals("STORED", a.line("set shared 0 -1 1\r\nx\r\n"));
+                    }
+                    assertEquals(0, a.currItems());
+                    assertEquals(0, b.currItems());
+                }
+            }
+        } finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+    }
+
+    @Test
+    void shutdownDrainsAnAcceptedCommandAndItsReply() throws Exception {
+        Vertx vertx = Vertx.vertx();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
+            AppProperties config = config();
+            Node<String, String> pausedRead = new Node<>() {
+                public String id() { return "paused-read"; }
+                public String get(String key) {
+                    entered.countDown();
+                    try {
+                        if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Read timed out");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(e);
+                    }
+                    return null;
+                }
+                public boolean set(String key, String value, Duration ttl) { throw new UnsupportedOperationException(); }
+                public boolean delete(String key) { throw new UnsupportedOperationException(); }
+                public boolean compareAndSwap(String key, String value, long cas, Duration ttl) {
+                    throw new UnsupportedOperationException();
+                }
+                public void clear() { throw new UnsupportedOperationException(); }
+            };
+            var ring = new ConsistentHashRing<Node<String, String>>(Arrays::hashCode, 16);
+            ring.addNode(pausedRead, pausedRead.id().getBytes(StandardCharsets.UTF_8));
+            try (var cluster = new ClusterClient(ring, 1, StringCodec.UTF8, new HintedHandoffService(null));
+                 var server = new CanCachedServer(vertx, cluster, config, engine)) {
+                server.start();
+                try (var inFlight = new Client(server.port()); var idle = new Client(server.port())) {
+                    assertTrue(idle.line("version\r\n").startsWith("VERSION "));
+                    inFlight.socket.getOutputStream().write("get pending\r\n".getBytes(StandardCharsets.US_ASCII));
+                    assertTrue(entered.await(2, TimeUnit.SECONDS));
+                    var closing = CompletableFuture.runAsync(server::close);
+                    try {
+                        assertNull(idle.input.readLine());
+                        assertFalse(closing.isDone());
+                    } finally {
+                        release.countDown();
+                    }
+                    assertEquals("END", inFlight.input.readLine());
+                    assertNull(inFlight.input.readLine());
+                    closing.get(5, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            release.countDown();
+            vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
     void largePipelinedResponsesReachASlowReaderInOrderBeforeQuit() throws Exception {
         Vertx vertx = Vertx.vertx();
         try (var engine = CacheEngine.builder(StringCodec.UTF8, StringCodec.UTF8).vertx(vertx).build()) {
@@ -190,9 +292,13 @@ class CanCachedServerConsistencyTest {
     }
 
     private static AppProperties config() {
+        return config(1048576);
+    }
+
+    private static AppProperties config(int maxItemSize) {
         return proxy(AppProperties.class, Map.of(
                 "network", proxy(AppProperties.Network.class, Map.of("host", "127.0.0.1", "port", 0, "backlog", 128, "workerThreads", 4)),
-                "cancache", proxy(AppProperties.Cancache.class, Map.of("maxItemSizeBytes", 1048576, "maxCasRetries", 16)),
+                "cancache", proxy(AppProperties.Cancache.class, Map.of("maxItemSizeBytes", maxItemSize, "maxCasRetries", 16)),
                 "cluster", proxy(AppProperties.Cluster.class, Map.of(
                         "discovery", proxy(AppProperties.Discovery.class, Map.of("nodeId", Optional.of("test-node"))),
                         "replication", proxy(AppProperties.Replication.class, Map.of())))));
@@ -214,6 +320,17 @@ class CanCachedServerConsistencyTest {
         String line(String command) throws Exception {
             socket.getOutputStream().write(command.getBytes(StandardCharsets.US_ASCII));
             return input.readLine();
+        }
+        long currItems() throws Exception {
+            String line = line("stats\r\n");
+            long result = -1;
+            while (line != null && !line.equals("END")) {
+                if (line.startsWith("STAT curr_items ")) result = Long.parseLong(line.substring("STAT curr_items ".length()));
+                line = input.readLine();
+            }
+            assertEquals("END", line);
+            assertTrue(result >= 0);
+            return result;
         }
         long token(String key) throws Exception {
             String header = line("gets " + key + "\r\n");

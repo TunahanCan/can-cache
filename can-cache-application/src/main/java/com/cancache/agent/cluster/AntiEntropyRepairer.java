@@ -24,6 +24,7 @@ public final class AntiEntropyRepairer
     private static final Logger LOG = Logger.getLogger(AntiEntropyRepairer.class);
 
     private final ConsistentHashRing<Node<String, String>> ring;
+    private final ConsistentHashRing<String> fixedPlacement;
     private final Node<String, String> localNode;
     private final CacheEngine<String, String> localEngine;
     private final int replicationFactor;
@@ -60,6 +61,19 @@ public final class AntiEntropyRepairer
                 maxRepairsPerRun, repairRatePerSecond, System::nanoTime, TimeUnit.NANOSECONDS::sleep);
     }
 
+    public AntiEntropyRepairer(ConsistentHashRing<Node<String, String>> ring,
+                               Node<String, String> localNode,
+                               CacheEngine<String, String> localEngine,
+                               int replicationFactor,
+                               MetricsRegistry metrics,
+                               int maxRepairsPerRun,
+                               int repairRatePerSecond,
+                               ConsistentHashRing<String> fixedPlacement)
+    {
+        this(ring, localNode, localEngine, replicationFactor, metrics, maxRepairsPerRun,
+                repairRatePerSecond, System::nanoTime, TimeUnit.NANOSECONDS::sleep, fixedPlacement);
+    }
+
     AntiEntropyRepairer(ConsistentHashRing<Node<String, String>> ring,
                         Node<String, String> localNode,
                         CacheEngine<String, String> localEngine,
@@ -70,7 +84,23 @@ public final class AntiEntropyRepairer
                         LongSupplier nanoTime,
                         NanosSleeper sleeper)
     {
+        this(ring, localNode, localEngine, replicationFactor, metrics, maxRepairsPerRun,
+                repairRatePerSecond, nanoTime, sleeper, null);
+    }
+
+    private AntiEntropyRepairer(ConsistentHashRing<Node<String, String>> ring,
+                                Node<String, String> localNode,
+                                CacheEngine<String, String> localEngine,
+                                int replicationFactor,
+                                MetricsRegistry metrics,
+                                int maxRepairsPerRun,
+                                int repairRatePerSecond,
+                                LongSupplier nanoTime,
+                                NanosSleeper sleeper,
+                                ConsistentHashRing<String> fixedPlacement)
+    {
         this.ring = Objects.requireNonNull(ring, "ring");
+        this.fixedPlacement = fixedPlacement;
         this.localNode = Objects.requireNonNull(localNode, "localNode");
         this.localEngine = Objects.requireNonNull(localEngine, "localEngine");
         this.replicationFactor = Math.max(1, replicationFactor);
@@ -107,11 +137,16 @@ public final class AntiEntropyRepairer
         }
 
         AtomicInteger repairBudget = new AtomicInteger(maxRepairsPerRun);
+        Map<String, Node<String, String>> available = new HashMap<>();
+        if (fixedPlacement != null) {
+            ring.nodes().forEach(node -> available.put(node.id(), node));
+        }
         localEngine.forEachEntry((key, valueBytes, engineExpireAt) ->
-                repairEntry(key, new String(valueBytes, StandardCharsets.UTF_8), engineExpireAt, repairBudget));
+                repairEntry(key, new String(valueBytes, StandardCharsets.UTF_8), engineExpireAt, repairBudget, available));
     }
 
-    private void repairEntry(String key, String value, long engineExpireAt, AtomicInteger repairBudget)
+    private void repairEntry(String key, String value, long engineExpireAt, AtomicInteger repairBudget,
+                             Map<String, Node<String, String>> available)
     {
         Integer nextReplica = pendingEntries.get(key);
         if (repairBudget.get() <= 0 || nextReplica == null) {
@@ -123,19 +158,14 @@ public final class AntiEntropyRepairer
             return;
         }
 
-        List<Node<String, String>> replicas = ring.getReplicas(key.getBytes(StandardCharsets.UTF_8), replicationFactor);
-        if (replicas.stream().noneMatch(node -> Objects.equals(node.id(), localNode.id()))) {
+        List<Node<String, String>> replicas = replicas(key, available);
+        if (replicas.stream().noneMatch(node -> node != null && Objects.equals(node.id(), localNode.id()))) {
             pendingEntries.remove(key);
             return;
         }
-        List<Node<String, String>> remoteReplicas = replicas.stream()
-                .filter(node -> !Objects.equals(node.id(), localNode.id()))
-                .toList();
-        if (nextReplica >= remoteReplicas.size()) {
-            pendingEntries.remove(key);
-            return;
-        }
-        for (int index = nextReplica; index < remoteReplicas.size(); index++) {
+        for (int index = nextReplica; index < replicas.size(); index++) {
+            Node<String, String> replica = replicas.get(index);
+            if (replica == null || Objects.equals(replica.id(), localNode.id())) continue;
             if (repairBudget.get() <= 0) {
                 pendingEntries.put(key, index);
                 return;
@@ -151,10 +181,19 @@ public final class AntiEntropyRepairer
                 pendingEntries.remove(key);
                 return;
             }
-            repairReplica(key, value, ttl, remoteReplicas.get(index));
+            repairReplica(key, value, ttl, replica);
             repairBudget.decrementAndGet();
         }
         pendingEntries.remove(key);
+    }
+
+    private List<Node<String, String>> replicas(String key, Map<String, Node<String, String>> available)
+    {
+        byte[] encodedKey = key.getBytes(StandardCharsets.UTF_8);
+        if (fixedPlacement == null) return ring.getReplicas(encodedKey, replicationFactor);
+        // Retain unavailable slots so resumptions use the same positions when an owner comes back.
+        return fixedPlacement.getReplicas(encodedKey, replicationFactor).stream()
+                .map(available::get).toList();
     }
 
     private boolean awaitRepairSlot()

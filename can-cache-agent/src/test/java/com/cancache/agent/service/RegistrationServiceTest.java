@@ -26,6 +26,19 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 class RegistrationServiceTest {
 
     @Test
+    void subsecondLeaseAcknowledgementShouldMatchTheRoutingDeadline() throws Exception {
+        try (Fixture fixture = new Fixture(Optional.empty(), Duration.ofMillis(100))) {
+            assertEquals("OK REGISTERED cache-node:11212 lease-ms=100", fixture.send("REGISTER cache-node 11212"));
+            NodeStats node = fixture.registry.all().getFirst();
+            assertEquals(node.lastRegistration().plusMillis(100), node.registrationExpiresAt());
+            fixture.clock.addAndGet(99);
+            assertEquals(List.of(node), fixture.registry.ready());
+            fixture.clock.incrementAndGet();
+            assertTrue(fixture.registry.ready().isEmpty(), "Routing must stop at the acknowledged deadline before periodic cleanup");
+        }
+    }
+
+    @Test
     void registrationProtocolShouldAuthenticateAndAcknowledgeAcceptedLeases() throws Exception {
         Vertx vertx = Vertx.vertx();
         NetClient client = vertx.createNetClient();
@@ -175,7 +188,11 @@ class RegistrationServiceTest {
         final RegistrationService service = new RegistrationService();
 
         Fixture(Optional<String> token) {
-            AgentConfig config = config(token);
+            this(token, Duration.ofSeconds(15));
+        }
+
+        Fixture(Optional<String> token, Duration ttl) {
+            AgentConfig config = config(token, ttl);
             MetricsModel metrics = new MetricsModel();
             health.config = config;
             health.registry = registry;
@@ -226,6 +243,10 @@ class RegistrationServiceTest {
     }
 
     private static AgentConfig config(Optional<String> registrationToken) {
+        return config(registrationToken, Duration.ofSeconds(15));
+    }
+
+    private static AgentConfig config(Optional<String> registrationToken, Duration leaseTtl) {
         AgentConfig.Registration registration = new AgentConfig.Registration() {
             @Override
             public boolean enabled() {
@@ -244,7 +265,7 @@ class RegistrationServiceTest {
 
             @Override
             public Duration ttl() {
-                return Duration.ofSeconds(15);
+                return leaseTtl;
             }
 
             @Override

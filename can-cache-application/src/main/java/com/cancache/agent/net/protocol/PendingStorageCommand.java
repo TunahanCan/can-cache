@@ -1,14 +1,12 @@
 package com.cancache.agent.net.protocol;
 
-import java.time.Duration;
-
 /**
  * İstemciden okunacak gövde verisini tanımlar.
  */
 public record PendingStorageCommand(String command,
                                     String key,
                                     int flags,
-                                    Duration ttl,
+                                    long expirationSeconds,
                                     int bytes,
                                     boolean noreply,
                                     boolean isCas,

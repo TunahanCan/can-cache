@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -52,6 +53,32 @@ class ConsistentHashRingTest
             // Then
             assertEquals(List.of("A"), ring.nodes(), "Removed node should no longer be present");
             assertEquals(List.of("A"), ring.getReplicas(bytes("key"), 2), "Removed node should not be returned as a replica");
+        }
+
+        @Test
+        void collidingTokensKeepBothNodesAndUseTheSameOrderAcrossDiscoveryOrders()
+        {
+            var first = new ConsistentHashRing<String>(Arrays::hashCode, 64);
+            var second = new ConsistentHashRing<String>(Arrays::hashCode, 64);
+            first.addNode("Aa", bytes("Aa"));
+            first.addNode("BB", bytes("BB"));
+            second.addNode("BB", bytes("BB"));
+            second.addNode("Aa", bytes("Aa"));
+
+            assertEquals(List.of("Aa", "BB"), first.getReplicas(bytes("key"), 2));
+            assertEquals(first.getReplicas(bytes("key"), 2), second.getReplicas(bytes("key"), 2));
+            first.removeNode("Aa", bytes("Aa"));
+            assertEquals(List.of("BB"), first.nodes());
+        }
+
+        @Test
+        void removalOfAnOldEndpointCannotRemoveItsReplacement()
+        {
+            ring.addNode("old-endpoint", bytes("A"));
+            ring.addNode("new-endpoint", bytes("A"));
+            ring.removeNode("old-endpoint", bytes("A"));
+
+            assertEquals(List.of("new-endpoint"), ring.nodes());
         }
     }
 

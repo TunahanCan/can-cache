@@ -19,7 +19,7 @@ class CacheExpirationIndexTest {
     @Test
     void largeIndexRemainsOrderedAfterExpiringMostKeysAndGrowingAgain() {
         List<Integer> removed = new ArrayList<>();
-        CacheSegment<Integer> segment = new CacheSegment<>(8_192, new LruEvictionPolicy<>(), removed::add);
+        CacheSegment<Integer> segment = new CacheSegment<>(8_192, new LruEvictionPolicy<>(), (key, reason) -> removed.add(key));
         for (int key = 0; key < 4_096; key++) segment.put(key, value(key + 1));
         assertEquals(4_090, segment.expireEntries(4_090));
         assertEquals(6, segment.expirationEntryCount());
@@ -51,7 +51,7 @@ class CacheExpirationIndexTest {
     @Test
     void deletionEvictionReplayAndClearRemoveTheirDeadlinesImmediately() {
         List<String> removed = new ArrayList<>();
-        CacheSegment<String> segment = new CacheSegment<>(2, new LruEvictionPolicy<>(), removed::add);
+        CacheSegment<String> segment = new CacheSegment<>(2, new LruEvictionPolicy<>(), (key, reason) -> removed.add(key));
         segment.put("a", value(100));
         segment.put("b", value(200));
         segment.put("c", value(300));
@@ -97,7 +97,7 @@ class CacheExpirationIndexTest {
     void removalListenerCanReinsertTheSameKeyWithoutItsOldDeadlineSurviving() {
         AtomicReference<CacheSegment<String>> reference = new AtomicReference<>();
         AtomicBoolean reinsert = new AtomicBoolean(true);
-        CacheSegment<String> segment = new CacheSegment<>(2, new LruEvictionPolicy<>(), key -> {
+        CacheSegment<String> segment = new CacheSegment<>(2, new LruEvictionPolicy<>(), (key, reason) -> {
             if (reinsert.getAndSet(false)) reference.get().put(key, value(200));
         });
         reference.set(segment);

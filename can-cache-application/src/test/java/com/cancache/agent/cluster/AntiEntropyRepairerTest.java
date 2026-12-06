@@ -112,6 +112,27 @@ class AntiEntropyRepairerTest
     }
 
     @Test
+    void fixedPlacementDoesNotRepairAReplacementOutsideTheKeysReplicaSet()
+    {
+        var placement = new ConsistentHashRing<String>(new ControlledHash(), 1);
+        for (String id : List.of("leader", "replica1", "replica2")) {
+            placement.addNode(id, bytes(id));
+        }
+        var fixedRepair = new AntiEntropyRepairer(ring, local, engine, 2, metrics, 100, 0, placement);
+        String value = encodedValue("value", 0, 1, 0);
+        engine.set("clientKey", value);
+        ring.removeNode(replica1, bytes("replica1"));
+
+        fixedRepair.runOnce();
+        assertNull(replica2.storedValue());
+
+        ring.addNode(replica1, bytes("replica1"));
+        fixedRepair.runOnce();
+        assertEquals(value, replica1.storedValue());
+        assertNull(replica2.storedValue());
+    }
+
+    @Test
     void shouldPropagateVersionedTombstonesOverOlderLiveValues()
     {
         String live = new ReplicaRecord(10, "node-a", 0, "old").encode();

@@ -22,6 +22,43 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class RemoteNodeLifecycleTest {
     @Test
+    void aWaitingBorrowerConnectsWhenTheOnlySocketCloses() throws Exception {
+        FakeTransport first = new FakeTransport();
+        FakeTransport replacement = new FakeTransport();
+        first.replacement = replacement;
+        first.connect.complete(first.socket);
+        replacement.connect.complete(replacement.socket);
+        try (RemoteNode remote = first.remote()) {
+            CompletableFuture<String> firstResult = new CompletableFuture<>();
+            Thread.startVirtualThread(() -> get(remote, firstResult));
+            first.writeStarted.get(1, TimeUnit.SECONDS);
+
+            CompletableFuture<String> nextResult = new CompletableFuture<>();
+            Thread nextBorrower = Thread.startVirtualThread(() -> get(remote, nextResult));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+            while (nextBorrower.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertEquals(Thread.State.TIMED_WAITING, nextBorrower.getState());
+
+            first.socket.close();
+            assertThrows(ExecutionException.class, () -> firstResult.get(1, TimeUnit.SECONDS));
+            replacement.writeStarted.get(1, TimeUnit.SECONDS);
+            replacement.dataHandler.get().handle(Buffer.buffer().appendByte(NodeProtocol.RESP_MISS));
+            assertNull(nextResult.get(1, TimeUnit.SECONDS));
+            assertEquals(2, first.connectCalls.get());
+        }
+    }
+
+    private static void get(RemoteNode remote, CompletableFuture<String> result) {
+        try {
+            result.complete(remote.get("key"));
+        } catch (Throwable error) {
+            result.completeExceptionally(error);
+        }
+    }
+
+    @Test
     void oversizedResponseIsRejectedBeforeWaitingForItsPayload() throws Exception {
         FakeTransport transport = new FakeTransport();
         transport.connect.complete(transport.socket);
@@ -165,6 +202,7 @@ class RemoteNodeLifecycleTest {
         final AtomicInteger connectCalls = new AtomicInteger();
         final AtomicReference<Handler<Buffer>> dataHandler = new AtomicReference<>();
         final AtomicReference<Handler<Void>> closeHandler = new AtomicReference<>();
+        FakeTransport replacement;
         Promise<Void> closeResult;
         final NetSocket socket = proxy(NetSocket.class, (instance, method, arguments) -> {
             return switch (method.getName()) {
@@ -196,9 +234,9 @@ class RemoteNodeLifecycleTest {
         RemoteNode remote() {
             NetClient client = proxy(NetClient.class, (instance, method, arguments) -> switch (method.getName()) {
                 case "connect" -> {
-                    connectCalls.incrementAndGet();
+                    int call = connectCalls.incrementAndGet();
                     connectStarted.complete(null);
-                    yield connect.future();
+                    yield call > 1 && replacement != null ? replacement.connect.future() : connect.future();
                 }
                 case "close" -> closeResult == null ? Future.succeededFuture() : closeResult.future();
                 default -> throw new UnsupportedOperationException(method.getName());

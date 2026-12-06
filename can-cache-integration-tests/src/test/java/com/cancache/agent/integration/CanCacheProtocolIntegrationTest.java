@@ -176,7 +176,14 @@ class CanCacheProtocolIntegrationTest extends IntegrationTestSupport {
             assertDelta(before, after, "cmd_get", 2);
             assertDelta(before, after, "get_hits", 1);
             assertDelta(before, after, "get_misses", 1);
-            assertTrue(Long.parseLong(after.get("curr_items")) >= 1);
+            // curr_items describes local storage. An entry server can route a write to other nodes.
+            boolean storedOnANode = false;
+            for (var node : IntegrationEnvironment.nodes()) {
+                try (var local = IntegrationEnvironment.connect(node.cache())) {
+                    storedOnANode |= Long.parseLong(local.stats().get("curr_items")) >= 1;
+                }
+            }
+            assertTrue(storedOnANode);
         }
     }
 

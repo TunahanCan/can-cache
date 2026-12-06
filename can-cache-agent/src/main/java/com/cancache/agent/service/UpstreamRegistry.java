@@ -72,7 +72,7 @@ public class UpstreamRegistry {
         }
         NodeStats node = nodes.computeIfAbsent(key, ignored -> new NodeStats(address));
         long now = currentTimeMillis.getAsLong();
-        long ttl = Math.max(1000L, ttlMillis);
+        long ttl = Math.max(1L, ttlMillis);
         long expiresAt = ttl > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + ttl;
         registeredUntilEpochMillis.put(key, expiresAt);
         node.register(metadata, now, expiresAt);

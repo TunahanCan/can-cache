@@ -5,6 +5,7 @@ import com.cancache.agent.cluster.ReadRepairMode;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -64,6 +65,8 @@ public interface AppProperties
 
         @WithDefault("1")
         int replicationFactor();
+
+        Optional<List<String>> strictMembers();
 
         Discovery discovery();
         Replication replication();

@@ -38,6 +38,8 @@ public final class ClusterClient implements AutoCloseable
     private final Codec<String> keyCodec;
     private final HintedHandoffService hintedHandoffService;
     private final ReadRepairSettings readRepairSettings;
+    private final FlushState flushState;
+    private final ConsistentHashRing<String> fixedPlacement;
     private final ExecutorService repairExecutor;
     private final Set<String> repairsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicLong nextRepairNanos = new AtomicLong();
@@ -61,11 +63,24 @@ public final class ClusterClient implements AutoCloseable
                          MetricsRegistry metrics,
                          ReadRepairSettings readRepairSettings)
     {
+        this(ring, replicationFactor, keyCodec, hintedHandoffService, metrics, readRepairSettings, null);
+    }
+
+    public ClusterClient(ConsistentHashRing<Node<String, String>> ring,
+                         int replicationFactor,
+                         Codec<String> keyCodec,
+                         HintedHandoffService hintedHandoffService,
+                         MetricsRegistry metrics,
+                         ReadRepairSettings readRepairSettings,
+                         ConsistentHashRing<String> fixedPlacement)
+    {
         this.ring = Objects.requireNonNull(ring, "ring");
         this.replicationFactor = Math.max(1, replicationFactor);
         this.keyCodec = Objects.requireNonNull(keyCodec, "keyCodec");
         this.hintedHandoffService = Objects.requireNonNull(hintedHandoffService, "hintedHandoffService");
         this.readRepairSettings = readRepairSettings == null ? ReadRepairSettings.defaults() : readRepairSettings;
+        this.flushState = hintedHandoffService.flushState();
+        this.fixedPlacement = fixedPlacement;
         this.repairExecutor = boundedExecutor("read-repair-", this.readRepairSettings.maxThreads(),
                 this.readRepairSettings.queueCapacity());
         this.readRepairAttempts = counter(metrics, "read_repair_attempts_total");
@@ -99,7 +114,12 @@ public final class ClusterClient implements AutoCloseable
 
     private List<Node<String, String>> replicas(String key)
     {
-        return new ArrayList<>(ring.getReplicas(keyCodec.encode(key), replicationFactor));
+        byte[] encodedKey = keyCodec.encode(key);
+        if (fixedPlacement == null) return ring.getReplicas(encodedKey, replicationFactor);
+        Map<String, Node<String, String>> available = new HashMap<>();
+        ring.nodes().forEach(node -> available.put(node.id(), node));
+        return fixedPlacement.getReplicas(encodedKey, replicationFactor).stream()
+                .map(available::get).filter(Objects::nonNull).toList();
     }
 
     private int majority(int nodes)
@@ -107,12 +127,22 @@ public final class ClusterClient implements AutoCloseable
         return (nodes / 2) + 1;
     }
 
+    private boolean strict() {
+        return readRepairSettings.quorumPolicy() == QuorumPolicy.STRICT;
+    }
+
+    private int writeQuorum(int availableReplicas) {
+        return majority(strict() ? replicationFactor : availableReplicas);
+    }
+
     public boolean set(String key, String value, Duration ttl)
     {
+        FlushState.Generation generation = flushState.active();
         List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) return false;
+        if (nodes.size() < writeQuorum(nodes.size())) return false;
         List<ReplicaRead> reads = readAll(key, nodes);
-        String record = ReplicaRecord.create(value, ttl, newestRevision(reads)).encode();
+        if (strict() && reachable(reads) < writeQuorum(nodes.size())) return false;
+        String record = ReplicaRecord.create(value, ttl, newestRevision(reads), generation).encode();
         return replicate(key, record, nodes, null);
     }
 
@@ -124,12 +154,18 @@ public final class ClusterClient implements AutoCloseable
 
     private boolean conditionalWrite(String key, String value, Duration ttl, Long expectedCas, boolean absent)
     {
+        FlushState.Generation generation = flushState.active();
         List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) return false;
+        if (nodes.size() < writeQuorum(nodes.size())) return false;
         Node<String, String> primary = nodes.getFirst();
+        if (fixedPlacement != null && !primary.id().equals(
+                fixedPlacement.getReplicas(keyCodec.encode(key), replicationFactor).getFirst())) {
+            throw new IllegalStateException("Configured primary unavailable for conditional write");
+        }
         List<ReplicaRead> reads = readAll(key, nodes);
         ReplicaRead primaryRead = reads.getFirst();
         if (!primaryRead.reachable()) throw new IllegalStateException("Primary unavailable for conditional write");
+        if (strict() && reachable(reads) < writeQuorum(nodes.size())) return false;
         String newest = newestRecord(reads);
         if (absent && newest == null && reads.stream().anyMatch(read -> ReplicaRecord.liveValue(read.value()) != null)) {
             return false;
@@ -138,13 +174,17 @@ public final class ClusterClient implements AutoCloseable
             primary.apply(key, newest, null);
         }
         String current = primary.get(key);
+        ReplicaRecord previous = ReplicaRecord.decode(current);
+        if (newest != null && !Objects.equals(newest, current)
+                && (previous == null || previous.compareVersion(ReplicaRecord.decode(newest)) < 0)) {
+            return false;
+        }
         String live = ReplicaRecord.liveValue(current);
         if (absent ? live != null : live == null || StoredValueCodec.decode(live).cas() != expectedCas) {
             return false;
         }
-        ReplicaRecord previous = ReplicaRecord.decode(current);
         String record = ReplicaRecord.create(value, ttl,
-                Math.max(newestRevision(reads), previous == null ? 0 : previous.revision())).encode();
+                Math.max(newestRevision(reads), previous == null ? 0 : previous.revision()), generation).encode();
         if (!primary.compareAndSet(key, current, record, null)) return false;
         return replicate(key, record, nodes, primary);
     }
@@ -180,7 +220,7 @@ public final class ClusterClient implements AutoCloseable
         // Reachable replicas are still attempted; an error can therefore mean a
         // partial write, just as a quorum failure can. There is no rollback.
         if (handoffFailure != null) throw handoffFailure;
-        if (successes >= majority(nodes.size())) return true;
+        if (successes >= writeQuorum(nodes.size())) return true;
         if (leaderFailure != null) throw leaderFailure;
         return false;
     }
@@ -200,6 +240,10 @@ public final class ClusterClient implements AutoCloseable
         return revision;
     }
 
+    private static long reachable(List<ReplicaRead> reads) {
+        return reads.stream().filter(ReplicaRead::reachable).count();
+    }
+
     private static String newestRecord(List<ReplicaRead> reads) {
         ReplicaRecord winner = null;
         String encoded = null;
@@ -217,12 +261,12 @@ public final class ClusterClient implements AutoCloseable
     {
         List<Node<String, String>> nodes = replicas(key);
         List<ReplicaRead> reads = readAll(key, nodes);
+        if (strict() && reachable(reads) < majority(replicationFactor)) {
+            if (reads.stream().anyMatch(read -> read.value() != null)) increment(readRepairConflicts);
+            return null;
+        }
         String latest = newestRecord(reads);
         if (latest != null) {
-            long reachable = reads.stream().filter(ReplicaRead::reachable).count();
-            if (readRepairSettings.mode() == ReadRepairMode.QUORUM
-                    && readRepairSettings.quorumPolicy() == QuorumPolicy.STRICT
-                    && reachable < majority(nodes.size())) return null;
             if (readRepairSettings.enabled()) {
                 scheduleRepair(key, () -> {
                     increment(readRepairAttempts);
@@ -267,7 +311,7 @@ public final class ClusterClient implements AutoCloseable
         }
 
         int quorum = readRepairSettings.quorumPolicy() == QuorumPolicy.STRICT
-                ? majority(nodes.size())
+                ? majority(replicationFactor)
                 : majority(reachableNodes);
         String winner = null;
         int winnerCount = 0;
@@ -294,7 +338,8 @@ public final class ClusterClient implements AutoCloseable
     {
         try {
             String value = node.get(key);
-            if (value != null && encodedValueExpired(value, System.currentTimeMillis())) {
+            if (value != null && (!FlushState.allows(value, flushState.active())
+                    || encodedValueExpired(value, System.currentTimeMillis()))) {
                 value = null;
             }
             return new ReplicaRead(node, value, true);
@@ -409,6 +454,7 @@ public final class ClusterClient implements AutoCloseable
     private void setRepairValue(String key, String sourceValue, Duration ttl, Node<String, String> node)
     {
         try {
+            if (!FlushState.allows(sourceValue, flushState.active())) return;
             boolean applied = ReplicaRecord.decode(sourceValue) != null
                     ? node.apply(key, sourceValue, null)
                     : node.compareAndSet(key, null, sourceValue, ttl);
@@ -444,14 +490,16 @@ public final class ClusterClient implements AutoCloseable
 
     public boolean delete(String key)
     {
+        FlushState.Generation generation = flushState.active();
         List<Node<String, String>> nodes = replicas(key);
-        if (nodes.isEmpty()) return false;
+        if (nodes.size() < writeQuorum(nodes.size())) return false;
         List<ReplicaRead> reads = readAll(key, nodes);
+        if (strict() && reachable(reads) < writeQuorum(nodes.size())) return false;
         String newest = newestRecord(reads);
         boolean exists = newest != null ? ReplicaRecord.liveValue(newest) != null
                 : reads.stream().anyMatch(read -> ReplicaRecord.liveValue(read.value()) != null);
         if (!exists) return false;
-        String tombstone = ReplicaRecord.create(null, null, newestRevision(reads)).encode();
+        String tombstone = ReplicaRecord.create(null, null, newestRevision(reads), generation).encode();
         return replicate(key, tombstone, nodes, null);
     }
 
@@ -462,12 +510,35 @@ public final class ClusterClient implements AutoCloseable
 
     public void clear()
     {
-        for (Node<String, String> node : ring.nodes()) {
-            try {
-                node.clear();
-            } catch (RuntimeException e) {
-                LOG.debugf(e, "Failed to clear node %s", node.id());
+        scheduleClear(Duration.ZERO);
+    }
+
+    public void scheduleClear(Duration delay)
+    {
+        if (delay.isNegative()) throw new IllegalArgumentException("Negative flush delay");
+        long delayMillis = delay.toMillis();
+        List<Node<String, String>> nodes;
+        FlushState.Snapshot plan;
+        synchronized (ring) {
+            nodes = ring.nodes();
+            if (fixedPlacement != null && !nodes.stream().map(Node::id).toList().containsAll(fixedPlacement.nodes())) {
+                throw new IllegalStateException("Configured cluster members unavailable for flush");
             }
+            if (nodes.isEmpty()) throw new IllegalStateException("No cluster members available for flush");
+            plan = flushState.schedule(delayMillis);
+        }
+        IllegalStateException failure = null;
+        for (Node<String, String> node : nodes) {
+            try {
+                node.installFlush(plan);
+            } catch (RuntimeException e) {
+                if (failure == null) failure = new IllegalStateException("Flush was not acknowledged by every member");
+                failure.addSuppressed(e);
+            }
+        }
+        if (failure != null) throw failure;
+        if (delayMillis > 0 && System.currentTimeMillis() >= plan.activateAtMillis()) {
+            throw new IllegalStateException("Flush deadline elapsed before all members acknowledged");
         }
     }
 
